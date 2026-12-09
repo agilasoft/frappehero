@@ -479,3 +479,13 @@ test("a submitted payment shows the amounts and leaves them read only", async ()
 	assert.equal(rate.in_list_view, 1);
 	assert.equal(rate.read_only, 1);
 });
+
+test("taxes and deductions recalculate a multi-currency payment", async () => {
+	const { shared } = load({});
+	assert.equal(typeof shared.handlers["Advance Taxes and Charges"].tax_amount[0], "function");
+	assert.equal(typeof shared.handlers["Advance Taxes and Charges"].add_deduct_tax[0], "function");
+	assert.equal(typeof shared.handlers["Advance Taxes and Charges"].included_in_paid_amount[0], "function");
+	assert.equal(typeof shared.handlers["Payment Entry Deduction"].amount[0], "function");
+	assert.equal(typeof shared.handlers["Payment Entry"].taxes_add[0], "function");
+	assert.equal(typeof shared.handlers["Payment Entry"].deductions_remove[0], "function");
+});

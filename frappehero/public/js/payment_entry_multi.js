@@ -54,6 +54,70 @@ frappe.ui.form.on("Payment Entry", {
 	received_amount(frm) {
 		queue_preview(frm);
 	},
+
+	taxes_add(frm) {
+		queue_preview(frm);
+	},
+
+	taxes_remove(frm) {
+		queue_preview(frm);
+	},
+
+	deductions_add(frm) {
+		queue_preview(frm);
+	},
+
+	deductions_remove(frm) {
+		queue_preview(frm);
+	},
+});
+
+frappe.ui.form.on("Advance Taxes and Charges", {
+	charge_type(frm) {
+		queue_preview(frm);
+	},
+
+	account_head(frm) {
+		queue_preview(frm);
+	},
+
+	rate(frm) {
+		queue_preview(frm);
+	},
+
+	tax_amount(frm) {
+		queue_preview(frm);
+	},
+
+	add_deduct_tax(frm) {
+		queue_preview(frm);
+	},
+
+	included_in_paid_amount(frm) {
+		queue_preview(frm);
+	},
+
+	row_id(frm) {
+		queue_preview(frm);
+	},
+
+	cost_center(frm) {
+		queue_preview(frm);
+	},
+});
+
+frappe.ui.form.on("Payment Entry Deduction", {
+	account(frm) {
+		queue_preview(frm);
+	},
+
+	amount(frm) {
+		queue_preview(frm);
+	},
+
+	cost_center(frm) {
+		queue_preview(frm);
+	},
 });
 
 frappe.ui.form.on("Payment Entry Reference", {
@@ -322,6 +386,8 @@ function preview(frm) {
 			}
 			frm._hero_multi_lock = true;
 			apply_header(frm, message);
+			apply_tax_rows(frm, message.taxes || []);
+			apply_exchange_deduction(frm, message);
 			Promise.resolve(apply_rows(frm, message.references)).finally(() => {
 				frm.refresh_fields();
 				frm._hero_multi_signature = input_signature(frm);
@@ -630,6 +696,22 @@ function input_signature(frm) {
 			row.allocated_amount || 0,
 			row.hero_payment_rate || 0,
 		]),
+		taxes: (frm.doc.taxes || []).map((row) => [
+			row.charge_type || "",
+			row.account_head || "",
+			row.rate || 0,
+			row.tax_amount || 0,
+			row.add_deduct_tax || "",
+			row.included_in_paid_amount || 0,
+			row.row_id || 0,
+			row.cost_center || "",
+		]),
+		deductions: (frm.doc.deductions || []).map((row) => [
+			row.account || "",
+			row.amount || 0,
+			row.is_exchange_gain_loss ? 1 : 0,
+			row.cost_center || "",
+		]),
 	});
 }
 
@@ -647,6 +729,12 @@ function apply_header(frm, message) {
 		"base_received_amount",
 		"difference_amount",
 		"unallocated_amount",
+		"total_taxes_and_charges",
+		"base_total_taxes_and_charges",
+		"paid_amount_after_tax",
+		"received_amount_after_tax",
+		"base_paid_amount_after_tax",
+		"base_received_amount_after_tax",
 		"hero_multi_account",
 	].forEach((field) => {
 		if (message[field] !== undefined && frm.fields_dict[field]) {
@@ -656,6 +744,47 @@ function apply_header(frm, message) {
 	if (message.hero_multi_account !== undefined && frm.fields_dict.hero_multi_account) {
 		frm.doc.hero_multi_account = message.hero_multi_account;
 	}
+}
+
+function apply_tax_rows(frm, taxes) {
+	(frm.doc.taxes || []).forEach((row, index) => {
+		const found =
+			taxes.find((tax) => Number(tax.idx) === Number(row.idx)) || taxes[index];
+		if (!found) {
+			return;
+		}
+		["tax_amount", "base_tax_amount", "total", "base_total"].forEach((field) => {
+			if (found[field] !== undefined) {
+				row[field] = found[field];
+			}
+		});
+	});
+}
+
+function apply_exchange_deduction(frm, message) {
+	const amount = Number(message.exchange_deduction_amount || 0);
+	const rows = frm.doc.deductions || [];
+	const manual = rows.filter((row) => !row.is_exchange_gain_loss);
+	if (!amount) {
+		frm.doc.deductions = manual;
+		return;
+	}
+	let auto = rows.find((row) => row.is_exchange_gain_loss);
+	if (!auto) {
+		auto = frm.add_child ? frm.add_child("deductions") : null;
+		if (!auto) {
+			auto = { is_exchange_gain_loss: 1 };
+			manual.push(auto);
+			frm.doc.deductions = manual;
+		}
+	}
+	auto.account = message.gain_loss_account || auto.account || "";
+	auto.cost_center = message.cost_center || frm.doc.cost_center || auto.cost_center || "";
+	auto.amount = amount;
+	auto.is_exchange_gain_loss = 1;
+	frm.doc.deductions = (frm.doc.deductions || []).filter(
+		(row) => !row.is_exchange_gain_loss || row === auto
+	);
 }
 
 function apply_rows(frm, rows) {

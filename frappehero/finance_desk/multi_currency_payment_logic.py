@@ -6,6 +6,24 @@
 Pure functions. The desk document calls these, and the tests run without a site.
 Journal Entry posts an invoice row at the invoice conversion rate, so the party
 line uses the booked rate and the rate difference is its own line.
+
+Calculation order, which does not feed a later step back into an earlier one:
+
+1. Invoice allocations: historical account value, settlement value, bank amount.
+2. Manual deductions, ignoring rows marked ``is_exchange_gain_loss``.
+3. Taxes, on the company-currency settlement of those allocations. An included
+percentage uses that settlement too. It is not backed out of the settlement.
+4. The gross bank amount. A blank amount becomes the allocated bank total adjusted
+for included taxes and deductions. Exclusive taxes do not change it.
+5. A genuine advance, only when that gross bank amount exceeds the adjusted total.
+6. Exchange gain or loss: bank value, minus historical value, minus the advance,
+minus the included-tax and deduction adjustment. Conversion residue stays here.
+7. Ledger rows: party, advance, exchange, taxes, deductions, then the gross bank.
+
+Exclusive taxes also post an offset on the bank, so the entered bank amount stays
+the gross amount and a second save does not withhold the tax again. Included taxes
+do not offset the bank. Add and Deduct follow Payment Entry: on a receipt, Deduct
+debits the tax account and credits the bank.
 """
 
 from decimal import ROUND_HALF_UP, Decimal
@@ -81,19 +99,53 @@ def prepare_payment(payment, allocations, precision=2) -> dict:
 		raise MultiCurrencyPaymentError("Allocate at least one invoice.")
 
 	allocated_amount = _quantize(sum((row["payment_amount_dec"] for row in active), Decimal(0)), precision)
-	paid_amount = _paid_amount(payment, allocated_amount, payment_currency, precision)
-	unallocated = _quantize(paid_amount - allocated_amount, precision)
+	settlement_base = _quantize(sum((row["payment_base_dec"] for row in active), Decimal(0)), precision)
+	party_base = sum((row["booked_base_dec"] for row in active), Decimal(0))
+	deduction_rows = _deduction_rows(
+		(payment or {}).get("deductions"), company_currency, cost_center, precision
+	)
+	deduction_sum = _quantize(sum((row["amount_dec"] for row in deduction_rows), Decimal(0)), precision)
+	tax_rows = calculate_taxes(
+		(payment or {}).get("taxes"), settlement_base, company_currency, cost_center, precision
+	)
+	included_signed = _quantize(
+		sum((row["signed_dec"] for row in tax_rows if row["included"]), Decimal(0)), precision
+	)
+	exclusive_signed = _quantize(
+		sum((row["signed_dec"] for row in tax_rows if not row["included"]), Decimal(0)), precision
+	)
+	if payment_type == "Receive":
+		adjustment_base = _quantize(included_signed - deduction_sum, precision)
+	else:
+		adjustment_base = _quantize(included_signed + deduction_sum, precision)
+	required_bank = _quantize(allocated_amount + (adjustment_base / payment_rate), precision)
+	if required_bank < 0:
+		raise MultiCurrencyPaymentError("Taxes and deductions are larger than the invoice settlement.")
+	paid_amount = _paid_amount(payment, required_bank, payment_currency, precision)
+	unallocated = _quantize(paid_amount - required_bank, precision)
 	if unallocated < 0:
+		if required_bank == allocated_amount:
+			message = (
+				f"Paid amount {_show(paid_amount)} {payment_currency} is less than the allocated total "
+				f"{_show(allocated_amount)} {payment_currency}."
+			)
+			if exclusive_signed:
+				message += (
+					" Exclusive taxes are applied to this amount, so enter the amount before the tax."
+				)
+			raise MultiCurrencyPaymentError(message)
 		raise MultiCurrencyPaymentError(
-			f"Paid amount {_show(paid_amount)} {payment_currency} is less than the allocated total "
-			f"{_show(allocated_amount)} {payment_currency}."
+			f"Paid amount {_show(paid_amount)} {payment_currency} is less than "
+			f"{_show(required_bank)} {payment_currency} required after taxes and deductions."
 		)
 
 	advance = _advance(payment, unallocated, payment_currency, payment_rate, company_currency, precision)
-	party_base = sum((row["booked_base_dec"] for row in active), Decimal(0))
 	advance_base = advance["base_dec"] if advance else Decimal(0)
 	bank_base = _quantize(paid_amount * payment_rate, precision)
-	gap = _quantize(bank_base - party_base - advance_base, precision)
+	# Included taxes and deductions are their own lines. Subtracting them here
+	# keeps them out of the exchange account. What remains is the rate difference
+	# plus the rounding from converting the bank amount.
+	gap = _quantize(bank_base - party_base - advance_base - adjustment_base, precision)
 
 	party_side = "debit" if payment_type == "Pay" else "credit"
 	bank_side = "credit" if payment_type == "Pay" else "debit"
@@ -105,6 +157,17 @@ def prepare_payment(payment, allocations, precision=2) -> dict:
 	)
 	if gain_loss:
 		accounts.append(gain_loss)
+	_append_tax_lines(
+		accounts,
+		tax_rows,
+		payment_type,
+		bank_account,
+		payment_currency,
+		payment_rate,
+		company_currency,
+		precision,
+	)
+	_append_deduction_lines(accounts, deduction_rows, company_currency)
 	bank_line = _money_line(
 		bank_account,
 		paid_amount,
@@ -113,6 +176,7 @@ def prepare_payment(payment, allocations, precision=2) -> dict:
 		bank_side,
 	)
 	bank_line["account_currency"] = payment_currency
+	bank_line["row_type"] = "bank"
 	accounts.append(bank_line)
 	_require_balance(accounts, precision)
 
@@ -120,6 +184,8 @@ def prepare_payment(payment, allocations, precision=2) -> dict:
 		exchange_gain_loss = _quantize(-gap, precision)
 	else:
 		exchange_gain_loss = gap
+	exchange_deduction_amount = _quantize(-exchange_gain_loss, precision)
+	base_taxes = _quantize(sum((row["signed_dec"] for row in tax_rows), Decimal(0)), precision)
 	currencies = {payment_currency, company_currency}
 	currencies.update(row["account_currency"] for row in active)
 	if advance:
@@ -133,6 +199,14 @@ def prepare_payment(payment, allocations, precision=2) -> dict:
 		"unallocated_amount": _show(unallocated),
 		"base_paid_amount": _show(bank_base),
 		"exchange_gain_loss": _show(exchange_gain_loss),
+		"exchange_deduction_amount": _show(exchange_deduction_amount) if exchange_deduction_amount else 0,
+		"gain_loss_account": gain_loss_account,
+		"cost_center": cost_center,
+		"difference_amount": 0,
+		"base_total_taxes_and_charges": _show(base_taxes),
+		"exclusive_tax_base": _show(exclusive_signed),
+		"taxes": [_public_tax(row) for row in tax_rows],
+		"deductions": [_public_deduction(row) for row in deduction_rows],
 		"allocations": [_public_row(row) for row in active],
 		"advance": _public_advance(advance),
 		"accounts": accounts,
@@ -424,13 +498,261 @@ def _invoice_from_account(
 def _paid_amount(payment, allocated_amount, payment_currency, precision):
 	raw = (payment or {}).get("paid_amount")
 	if raw is None or raw is False or (isinstance(raw, str) and not raw.strip()):
-		if allocated_amount <= 0:
+		if allocated_amount < 0:
 			raise MultiCurrencyPaymentError(f"Enter the paid amount in {payment_currency}.")
 		return allocated_amount
 	paid = _amount(raw, precision)
 	if paid <= 0:
 		raise MultiCurrencyPaymentError(f"Enter the paid amount in {payment_currency}.")
 	return paid
+
+
+_CHARGE_TYPES = {
+	"Actual",
+	"On Paid Amount",
+	"On Net Total",
+	"On Previous Row Amount",
+	"On Previous Row Total",
+}
+
+
+def calculate_taxes(taxes, base_amount, company_currency, cost_center, precision=2):
+	"""Company-currency tax rows, using Payment Entry's charge types.
+
+	``base_amount`` is the company-currency settlement of the allocated invoices.
+	Percentage charges, included or not, use that settlement. The settlement is
+	the amount allocated to the invoices, so it is not already tax-inclusive and
+	is not divided by the tax rate. Whether a tax is included only decides, later,
+	if the bank amount moves by the tax. Actual amounts are the amounts entered.
+	The result does not read the bank amount, so an advance cannot change the tax.
+	"""
+	precision = int(precision)
+	company_currency = clean_text(company_currency)
+	base_amount = _quantize(_decimal(base_amount), precision)
+	rows = []
+	for index, source in enumerate(taxes or [], start=1):
+		source = source or {}
+		charge = clean_text(source.get("charge_type")) or "Actual"
+		if charge not in _CHARGE_TYPES:
+			raise MultiCurrencyPaymentError(
+				"Charge type must be Actual, On Paid Amount, On Previous Row Amount, "
+				"or On Previous Row Total."
+			)
+		account = clean_text(source.get("account") or source.get("account_head"))
+		currency = clean_text(source.get("account_currency")) or company_currency
+		if account and currency != company_currency:
+			raise MultiCurrencyPaymentError(f"Currency for {account} must be {company_currency}.")
+		add_deduct = clean_text(source.get("add_deduct_tax")) or "Add"
+		if add_deduct not in ("Add", "Deduct"):
+			raise MultiCurrencyPaymentError("Each tax row must add or deduct.")
+		rows.append(
+			{
+				"idx": _optional_int(source.get("idx")) or index,
+				"charge": charge,
+				"account": account,
+				"add_deduct": add_deduct,
+				"included": _flag(source.get("included_in_paid_amount")),
+				"rate": _decimal(source.get("rate")),
+				"entered": _amount(source.get("tax_amount"), precision),
+				"row_id": _optional_int(source.get("row_id")),
+				"cost_center": clean_text(source.get("cost_center")) or clean_text(cost_center),
+				"project": clean_text(source.get("project")),
+				"branch": clean_text(source.get("branch")),
+			}
+		)
+	if not rows:
+		return []
+	rows.sort(key=lambda row: row["idx"])
+	running = base_amount
+	for row in rows:
+		current = _current_tax_amount(row, rows, base_amount, precision)
+		if current < 0:
+			raise MultiCurrencyPaymentError(
+				"Enter a tax amount as a positive number and choose Add or Deduct."
+			)
+		if current and not row["account"]:
+			raise MultiCurrencyPaymentError("Each tax row needs an account.")
+		if current and not row["cost_center"]:
+			raise MultiCurrencyPaymentError(f"{row['account']} needs a cost center.")
+		signed = current if row["add_deduct"] == "Add" else -current
+		running = _quantize(running + signed, precision)
+		row["tax_amount_dec"] = current
+		row["tax_amount"] = _show(current)
+		row["signed_dec"] = signed
+		row["total_dec"] = running
+	return rows
+
+
+def amount_after_exclusive_tax(amount, exclusive_company, rate, precision=2):
+	"""Move a currency amount by an exclusive tax converted at ``rate``."""
+	rate = _decimal(rate)
+	if rate <= 0:
+		rate = Decimal(1)
+	adjusted = _decimal(amount) + (_decimal(exclusive_company) / rate)
+	return _show(_quantize(adjusted, int(precision)))
+
+
+def _deduction_rows(sources, company_currency, cost_center, precision):
+	rows = []
+	for source in sources or []:
+		source = source or {}
+		if _flag(source.get("is_exchange_gain_loss")):
+			continue
+		account = clean_text(source.get("account"))
+		amount = _amount(source.get("amount"), precision)
+		if not account and amount == 0:
+			continue
+		if not account:
+			raise MultiCurrencyPaymentError("Each deduction needs an account.")
+		currency = clean_text(source.get("account_currency")) or company_currency
+		if currency != company_currency:
+			raise MultiCurrencyPaymentError(f"Currency for {account} must be {company_currency}.")
+		center = clean_text(source.get("cost_center")) or clean_text(cost_center)
+		if amount and not center:
+			raise MultiCurrencyPaymentError(f"{account} needs a cost center.")
+		rows.append(
+			{
+				"account": account,
+				"amount_dec": amount,
+				"cost_center": center,
+				"project": clean_text(source.get("project")),
+				"branch": clean_text(source.get("branch")),
+			}
+		)
+	return rows
+
+
+def _append_tax_lines(
+	accounts,
+	tax_rows,
+	payment_type,
+	bank_account,
+	payment_currency,
+	payment_rate,
+	company_currency,
+	precision,
+):
+	for row in tax_rows:
+		if row["tax_amount_dec"] == 0:
+			continue
+		side = _tax_side(payment_type, row["add_deduct"])
+		line = _money_line(row["account"], row["tax_amount_dec"], Decimal(1), row["tax_amount_dec"], side)
+		line["account_currency"] = company_currency
+		line["cost_center"] = row["cost_center"]
+		line["row_type"] = "tax"
+		_copy_place(line, row)
+		accounts.append(line)
+		if row["included"]:
+			continue
+		bank_amount = _quantize(row["tax_amount_dec"] / payment_rate, precision)
+		if bank_amount <= 0:
+			raise MultiCurrencyPaymentError(
+				f"The tax on {row['account']} is too small to post in {payment_currency}."
+			)
+		offset_rate = payment_rate
+		if payment_currency != company_currency:
+			offset_rate = _quantize(row["tax_amount_dec"] / bank_amount, 9)
+		offset = _money_line(
+			bank_account,
+			bank_amount,
+			offset_rate,
+			row["tax_amount_dec"],
+			"debit" if side == "credit" else "credit",
+		)
+		offset["account_currency"] = payment_currency
+		offset["cost_center"] = row["cost_center"]
+		offset["row_type"] = "tax_bank"
+		accounts.append(offset)
+
+
+def _append_deduction_lines(accounts, rows, company_currency):
+	for row in rows:
+		if row["amount_dec"] == 0:
+			continue
+		side = "debit" if row["amount_dec"] > 0 else "credit"
+		amount = abs(row["amount_dec"])
+		line = _money_line(row["account"], amount, Decimal(1), amount, side)
+		line["account_currency"] = company_currency
+		line["cost_center"] = row["cost_center"]
+		line["row_type"] = "deduction"
+		_copy_place(line, row)
+		accounts.append(line)
+
+
+def _tax_side(payment_type, add_deduct):
+	if payment_type == "Receive":
+		return "credit" if add_deduct == "Add" else "debit"
+	return "debit" if add_deduct == "Add" else "credit"
+
+
+def _current_tax_amount(row, rows, base_amount, precision):
+	if row["charge"] == "Actual":
+		return row["entered"]
+	if row["charge"] in ("On Paid Amount", "On Net Total"):
+		return _quantize((row["rate"] / Decimal(100)) * base_amount, precision)
+	previous = _previous_tax(row, rows)
+	if row["charge"] == "On Previous Row Amount":
+		base = previous.get("tax_amount_dec", previous.get("entered", Decimal(0)))
+	else:
+		base = previous.get("total_dec", Decimal(0))
+	return _quantize((row["rate"] / Decimal(100)) * base, precision)
+
+
+def _previous_tax(row, rows):
+	earlier = [item for item in rows if item["idx"] < row["idx"]]
+	if not earlier:
+		raise MultiCurrencyPaymentError(
+			"Cannot select charge type as 'On Previous Row Amount' or 'On Previous Row Total' for first row"
+		)
+	target = row["row_id"] or max(item["idx"] for item in earlier)
+	found = next((item for item in earlier if item["idx"] == target), None)
+	if found is None:
+		raise MultiCurrencyPaymentError(f"Tax row {row['idx']} does not point at an earlier tax row.")
+	return found
+
+
+def _copy_place(line, row):
+	if row.get("project"):
+		line["project"] = row["project"]
+	if row.get("branch"):
+		line["branch"] = row["branch"]
+
+
+def _public_tax(row):
+	return {
+		"idx": row["idx"],
+		"account": row["account"],
+		"charge_type": row["charge"],
+		"add_deduct_tax": row["add_deduct"],
+		"included_in_paid_amount": 1 if row["included"] else 0,
+		"tax_amount": _show(row["tax_amount_dec"]),
+		"base_tax_amount": _show(row["tax_amount_dec"]),
+		"total": _show(row["total_dec"]),
+		"base_total": _show(row["total_dec"]),
+		"cost_center": row["cost_center"],
+	}
+
+
+def _public_deduction(row):
+	return {
+		"account": row["account"],
+		"amount": _show(row["amount_dec"]),
+		"cost_center": row["cost_center"],
+		"is_exchange_gain_loss": 0,
+	}
+
+
+def _flag(value):
+	return value not in (None, False, "", 0, "0")
+
+
+def _optional_int(value):
+	if value in (None, False, ""):
+		return None
+	try:
+		return int(value)
+	except (TypeError, ValueError):
+		return None
 
 
 def _advance(payment, unallocated, payment_currency, payment_rate, company_currency, precision):

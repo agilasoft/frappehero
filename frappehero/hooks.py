@@ -105,8 +105,10 @@ scheduler_events = {
 # Exchange Rate. Grand Total and Outstanding stay off that grid. Allocated
 # Amount stays in the party account currency.
 # Payment Entry allocates one bank amount across several party accounts and
-# invoice currencies. The party lines, advance, rate difference, and bank line
-# post on that Payment Entry. A payment on one account is unchanged.
+# invoice currencies. The party lines, advance, taxes, deductions, rate
+# difference, and bank line post on that Payment Entry. Taxes and deductions
+# are allowed when the invoice currency differs from the account currency.
+# A payment on one account in that account's currency is unchanged.
 # Opening Invoice Creation Tool accepts a Credit Note upload as a return Sales
 # Invoice and a Debit Note upload as a return Purchase Invoice.
 # Proof of Payment stores a file on the payment and stamps who uploaded it.
