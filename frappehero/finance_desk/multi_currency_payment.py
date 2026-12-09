@@ -54,7 +54,6 @@ def prepare_payment_entry(doc):
 		frappe.throw(_("Multiple accounts are available for customers and suppliers."))
 	_fill_missing_accounts(doc)
 	_fill_account_currencies(doc)
-	_validate_adjustment_accounts(doc)
 	prepared = _prepare(doc)
 	_write(doc, prepared)
 	return prepared
@@ -821,30 +820,40 @@ def _precision(doc):
 	return value if value >= 0 else 2
 
 
-def _validate_adjustment_accounts(doc):
-	for tax in _tax_sources(doc):
-		if tax["account"]:
-			ledger(tax["account"], doc.company)
-	for deduction in _deduction_sources(doc):
-		if deduction["account"]:
-			ledger(deduction["account"], doc.company)
+def _ignored_tax_row(tax):
+	"""A blank Actual row is not a tax yet. Leave it out of the calculation."""
+	account = clean_text(tax.get("account_head"))
+	charge = clean_text(tax.get("charge_type")) or "Actual"
+	if account or _positive(tax.get("tax_amount")) or _positive(tax.get("rate")):
+		return False
+	return charge == "Actual"
+
+
+def _adjustment_currency(account, company):
+	"""Currency of a tax or deduction account, from the Account itself.
+
+	The child rows do not store a currency. An empty value must not be treated
+	as the company currency, or a foreign-currency account would post at rate 1.
+	"""
+	if not account:
+		return ""
+	return ledger(account, company).account_currency
 
 
 def _tax_sources(doc):
 	rows = []
 	for index, tax in enumerate(doc.get("taxes") or [], start=1):
+		if _ignored_tax_row(tax):
+			continue
 		account = clean_text(tax.get("account_head"))
 		charge = clean_text(tax.get("charge_type")) or "Actual"
-		if not account and not _positive(tax.get("tax_amount")) and not _positive(tax.get("rate")):
-			if charge == "Actual":
-				continue
 		rows.append(
 			{
 				"idx": tax.get("idx") or index,
 				"charge_type": charge,
 				"account": account,
 				"account_head": account,
-				"account_currency": clean_text(tax.get("account_currency")),
+				"account_currency": _adjustment_currency(account, doc.company),
 				"add_deduct_tax": clean_text(tax.get("add_deduct_tax")) or "Add",
 				"included_in_paid_amount": tax.get("included_in_paid_amount"),
 				"rate": tax.get("rate"),
@@ -869,7 +878,7 @@ def _deduction_sources(doc):
 		rows.append(
 			{
 				"account": account,
-				"account_currency": clean_text(deduction.get("account_currency")),
+				"account_currency": _adjustment_currency(account, doc.company),
 				"amount": deduction.get("amount"),
 				"cost_center": clean_text(deduction.get("cost_center")) or clean_text(doc.get("cost_center")),
 				"project": clean_text(deduction.get("project")),
@@ -881,15 +890,19 @@ def _deduction_sources(doc):
 
 
 def _write_tax_amounts(doc, prepared):
+	"""Copy computed tax amounts back onto the rows that were calculated.
+
+	Match by row number. A blank Actual row is not in the calculation, so it
+	must not pick up the next row's amount. That copy makes the following
+	validation see a tax with no account.
+	"""
 	by_index = {row["idx"]: row for row in prepared.get("taxes") or []}
-	seen = 0
 	for index, tax in enumerate(doc.get("taxes") or [], start=1):
+		if _ignored_tax_row(tax):
+			continue
 		computed = by_index.get(tax.get("idx") or index)
-		if computed is None and seen < len(prepared.get("taxes") or []):
-			computed = prepared["taxes"][seen]
 		if not computed:
 			continue
-		seen += 1
 		tax.tax_amount = computed["tax_amount"]
 		tax.base_tax_amount = computed["base_tax_amount"]
 		tax.total = computed["total"]

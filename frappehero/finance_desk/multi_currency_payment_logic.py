@@ -11,7 +11,8 @@ Calculation order, which does not feed a later step back into an earlier one:
 
 1. Invoice allocations: historical account value, settlement value, bank amount.
 2. Manual deductions, ignoring rows marked ``is_exchange_gain_loss``.
-3. Taxes, on the company-currency settlement of those allocations.
+3. Taxes, on the company-currency settlement of those allocations. An included
+percentage uses that settlement too. It is not backed out of the settlement.
 4. The gross bank amount. A blank amount becomes the allocated bank total adjusted
 for included taxes and deductions. Exclusive taxes do not change it.
 5. A genuine advance, only when that gross bank amount exceeds the adjusted total.
@@ -513,16 +514,17 @@ _CHARGE_TYPES = {
 	"On Previous Row Amount",
 	"On Previous Row Total",
 }
-_PREVIOUS_ROW = {"On Previous Row Amount", "On Previous Row Total"}
 
 
 def calculate_taxes(taxes, base_amount, company_currency, cost_center, precision=2):
 	"""Company-currency tax rows, using Payment Entry's charge types.
 
 	``base_amount`` is the company-currency settlement of the allocated invoices.
-	Percentage charges use that settlement. Included charges are treated as
-	already inside it. Actual amounts are the amounts entered. The result does
-	not read the bank amount, so an advance cannot change the tax.
+	Percentage charges, included or not, use that settlement. The settlement is
+	the amount allocated to the invoices, so it is not already tax-inclusive and
+	is not divided by the tax rate. Whether a tax is included only decides, later,
+	if the bank amount moves by the tax. Actual amounts are the amounts entered.
+	The result does not read the bank amount, so an advance cannot change the tax.
 	"""
 	precision = int(precision)
 	company_currency = clean_text(company_currency)
@@ -556,31 +558,14 @@ def calculate_taxes(taxes, base_amount, company_currency, cost_center, precision
 				"cost_center": clean_text(source.get("cost_center")) or clean_text(cost_center),
 				"project": clean_text(source.get("project")),
 				"branch": clean_text(source.get("branch")),
-				"fraction": Decimal(0),
-				"grand_fraction": Decimal(1),
 			}
 		)
 	if not rows:
 		return []
 	rows.sort(key=lambda row: row["idx"])
-	paid_after = base_amount
-	if any(row["included"] for row in rows):
-		cumulated = Decimal(0)
-		for index, row in enumerate(rows):
-			fraction = _tax_fraction(row, rows)
-			row["fraction"] = fraction
-			if index == 0:
-				row["grand_fraction"] = Decimal(1) + fraction
-			else:
-				row["grand_fraction"] = rows[index - 1]["grand_fraction"] + fraction
-			cumulated += fraction
-		denominator = Decimal(1) + cumulated
-		if denominator == 0:
-			raise MultiCurrencyPaymentError("Included taxes cancel the paid amount.")
-		paid_after = _quantize(base_amount / denominator, precision)
-	running = paid_after
+	running = base_amount
 	for row in rows:
-		current = _current_tax_amount(row, rows, paid_after, precision)
+		current = _current_tax_amount(row, rows, base_amount, precision)
 		if current < 0:
 			raise MultiCurrencyPaymentError(
 				"Enter a tax amount as a positive number and choose Add or Deduct."
@@ -700,27 +685,11 @@ def _tax_side(payment_type, add_deduct):
 	return "debit" if add_deduct == "Add" else "credit"
 
 
-def _tax_fraction(row, rows):
-	if not row["included"]:
-		return Decimal(0)
-	if row["charge"] == "On Paid Amount" or row["charge"] == "On Net Total":
-		fraction = row["rate"] / Decimal(100)
-	elif row["charge"] in _PREVIOUS_ROW:
-		previous = _previous_tax(row, rows)
-		key = "fraction" if row["charge"] == "On Previous Row Amount" else "grand_fraction"
-		fraction = (row["rate"] / Decimal(100)) * previous[key]
-	else:
-		return Decimal(0)
-	if row["add_deduct"] == "Deduct":
-		fraction *= -1
-	return fraction
-
-
-def _current_tax_amount(row, rows, paid_after, precision):
+def _current_tax_amount(row, rows, base_amount, precision):
 	if row["charge"] == "Actual":
 		return row["entered"]
 	if row["charge"] in ("On Paid Amount", "On Net Total"):
-		return _quantize((row["rate"] / Decimal(100)) * paid_after, precision)
+		return _quantize((row["rate"] / Decimal(100)) * base_amount, precision)
 	previous = _previous_tax(row, rows)
 	if row["charge"] == "On Previous Row Amount":
 		base = previous.get("tax_amount_dec", previous.get("entered", Decimal(0)))

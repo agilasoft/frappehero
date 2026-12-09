@@ -654,6 +654,77 @@ class TestTaxesAndDeductions(unittest.TestCase):
 		self.assertIn("less than the allocated total", str(caught.exception))
 		self.assertIn("before the tax", str(caught.exception))
 
+	def test_included_percentage_uses_the_settlement_and_not_a_backed_out_base(self):
+		result = prepare_payment(
+			_customer(
+				taxes=[
+					{
+						"charge_type": "On Paid Amount",
+						"account": "Output Tax",
+						"add_deduct_tax": "Add",
+						"included_in_paid_amount": 1,
+						"rate": 12,
+						"account_currency": "PHP",
+						"cost_center": "Main",
+					}
+				]
+			),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(result["paid_amount"], 112)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assertEqual(_single(result, "Output Tax")["credit"], 672)
+		self.assertEqual(result["accounts"][-1]["debit"], 6272)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assertNotIn("tax_bank", [row.get("row_type") for row in result["accounts"]])
+		self.assert_ledger(result)
+
+	def test_included_percentage_withholding_reduces_the_bank_by_the_full_rate(self):
+		result = prepare_payment(
+			_customer(
+				taxes=[
+					{
+						"charge_type": "On Net Total",
+						"account": "Creditable Tax Withheld",
+						"add_deduct_tax": "Deduct",
+						"included_in_paid_amount": 1,
+						"rate": 12,
+						"account_currency": "PHP",
+						"cost_center": "Main",
+					}
+				]
+			),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(result["paid_amount"], 88)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["debit"], 672)
+		self.assertEqual(result["accounts"][-1]["debit"], 4928)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
+	def test_included_supplier_percentage_withholding_reduces_the_bank_credit(self):
+		result = prepare_payment(
+			_payment(
+				taxes=[
+					{
+						"charge_type": "On Paid Amount",
+						"account": "Withholding Tax Payable",
+						"add_deduct_tax": "Deduct",
+						"included_in_paid_amount": 1,
+						"rate": 10,
+						"account_currency": "PHP",
+						"cost_center": "Main",
+					}
+				]
+			),
+			[_usd_on_php("PINV-USD", 100, booked=56, payment=56, doctype="Purchase Invoice", account="Creditors PHP")],
+		)
+		self.assertEqual(result["paid_amount"], 90)
+		self.assertEqual(_single(result, "Withholding Tax Payable")["credit"], 560)
+		self.assertEqual(result["accounts"][-1]["credit"], 5040)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
 	def test_included_withholding_uses_the_net_amount_received(self):
 		result = prepare_payment(
 			_customer(payment_exchange_rate="64.15", taxes=[_cwt(1000, included=1)]),
@@ -1057,6 +1128,149 @@ def _net(result, account):
 		"debit_ccy": sum((Decimal(str(row["debit_in_account_currency"])) for row in rows), Decimal(0)),
 		"credit_ccy": sum((Decimal(str(row["credit_in_account_currency"])) for row in rows), Decimal(0)),
 	}
+
+
+class TestTaxRowWiring(unittest.TestCase):
+	def test_a_blank_actual_row_does_not_absorb_the_next_tax(self):
+		desk = _desk()
+		blank = _Child(idx=1, charge_type="Actual", account_head="", tax_amount=0, rate=0)
+		real = _Child(
+			idx=2,
+			charge_type="Actual",
+			account_head="Creditable Tax Withheld",
+			add_deduct_tax="Deduct",
+			tax_amount=1000,
+			rate=0,
+			cost_center="Main",
+		)
+		doc = _Doc(company="ASL", cost_center="Main", taxes=[blank, real], deductions=[])
+		with _accounts(desk, {"Creditable Tax Withheld": "PHP"}):
+			sources = desk._tax_sources(doc)
+			self.assertEqual([row["account"] for row in sources], ["Creditable Tax Withheld"])
+			result = prepare_payment(
+				_customer(paid_amount=100, taxes=sources),
+				[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+			)
+			desk._write_tax_amounts(doc, result)
+		self.assertFalse(blank.tax_amount)
+		self.assertEqual(real.tax_amount, 1000)
+		with _accounts(desk, {"Creditable Tax Withheld": "PHP"}):
+			again = desk._tax_sources(doc)
+		self.assertEqual(len(again), 1)
+		self.assertEqual(again[0]["account"], "Creditable Tax Withheld")
+		calculate_taxes(again, Decimal("5600"), "PHP", "Main")
+
+	def test_tax_and_deduction_currency_comes_from_the_account(self):
+		desk = _desk()
+		tax = _Child(
+			idx=1,
+			charge_type="Actual",
+			account_head="USD Tax",
+			add_deduct_tax="Deduct",
+			tax_amount=10,
+			cost_center="Main",
+		)
+		deduction = _Child(account="USD Charges", amount=10, cost_center="Main")
+		doc = _Doc(company="ASL", cost_center="Main", taxes=[tax], deductions=[deduction])
+		with _accounts(desk, {"USD Tax": "USD", "USD Charges": "USD"}):
+			taxes = desk._tax_sources(doc)
+			deductions = desk._deduction_sources(doc)
+		self.assertEqual(taxes[0]["account_currency"], "USD")
+		self.assertEqual(deductions[0]["account_currency"], "USD")
+		with self.assertRaises(MultiCurrencyPaymentError) as caught:
+			prepare_payment(
+				_customer(paid_amount=100, taxes=taxes, deductions=deductions),
+				[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+			)
+		self.assertIn("must be PHP", str(caught.exception))
+
+	def test_a_company_currency_account_is_used_when_the_row_has_no_currency(self):
+		desk = _desk()
+		tax = _Child(
+			idx=1,
+			charge_type="Actual",
+			account_head="Creditable Tax Withheld",
+			add_deduct_tax="Deduct",
+			tax_amount=100,
+			cost_center="Main",
+		)
+		doc = _Doc(company="ASL", cost_center="Main", taxes=[tax], deductions=[])
+		self.assertIsNone(tax.get("account_currency"))
+		with _accounts(desk, {"Creditable Tax Withheld": "PHP"}):
+			sources = desk._tax_sources(doc)
+		self.assertEqual(sources[0]["account_currency"], "PHP")
+		result = prepare_payment(
+			_customer(paid_amount=100, taxes=sources),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["debit"], 100)
+		self.assert_ledger(result)
+
+	def assert_ledger(self, result):
+		debit, credit = _balanced(result["accounts"])
+		self.assertEqual(debit, credit)
+
+
+class _Child(dict):
+	def __getattr__(self, name):
+		try:
+			return self[name]
+		except KeyError as exc:
+			raise AttributeError(name) from exc
+
+	def __setattr__(self, name, value):
+		self[name] = value
+
+
+class _Doc:
+	def __init__(self, **values):
+		self.__dict__.update(values)
+
+	def get(self, name, default=None):
+		return getattr(self, name, default)
+
+
+class _accounts:
+	def __init__(self, desk, currencies):
+		self.desk = desk
+		self.currencies = currencies
+		self.previous = None
+
+	def __enter__(self):
+		self.previous = self.desk.ledger
+
+		def ledger(name, company):
+			currency = self.currencies[name]
+			return type("Account", (), {"name": name, "company": company, "account_currency": currency})()
+
+		self.desk.ledger = ledger
+		return ledger
+
+	def __exit__(self, exc_type, exc, traceback):
+		self.desk.ledger = self.previous
+
+
+def _desk():
+	import sys
+	import types
+
+	if "frappe" not in sys.modules:
+		frappe = types.ModuleType("frappe")
+
+		def whitelist(*_args, **_kwargs):
+			def decorator(fn):
+				return fn
+
+			return decorator
+
+		frappe.whitelist = whitelist
+		frappe._ = lambda message, *_args, **_kwargs: message
+		frappe.throw = lambda *args, **_kwargs: (_ for _ in ()).throw(RuntimeError(args[0] if args else ""))
+		frappe.PermissionError = type("PermissionError", (Exception,), {})
+		sys.modules["frappe"] = frappe
+	from frappehero.finance_desk import multi_currency_payment as desk
+
+	return desk
 
 
 if __name__ == "__main__":
