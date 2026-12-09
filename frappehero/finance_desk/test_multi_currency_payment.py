@@ -7,6 +7,7 @@ from pathlib import Path
 
 from frappehero.finance_desk.multi_currency_payment_logic import (
 	MultiCurrencyPaymentError,
+	calculate_taxes,
 	header_account,
 	paid_and_received,
 	party_side_amount,
@@ -518,7 +519,16 @@ class TestMultiCurrencyPayment(unittest.TestCase):
 		self.assertIn("Hero Multi Currency Payment", install)
 		self.assertIn("def build_gl_map", controller)
 		self.assertIn("def make_gl_entries", controller)
+		self.assertIn("merge_entries", controller)
+		self.assertIn("make_reverse_gl_entries", controller)
+		self.assertIn("_apply_tax_withholding", controller)
+		self.assertIn("add_regional_gl_entries", controller)
 		self.assertNotIn("make_exchange_gain_loss_journal(", controller)
+		allocation = (PACKAGE / "multi_currency_payment.py").read_text()
+		self.assertNotIn("Deductions and taxes stay on a payment that uses one account.", allocation)
+		self.assertIn("is_exchange_gain_loss", allocation)
+		self.assertIn('"taxes"', allocation)
+		self.assertIn("cheque.validate_payment", hooks)
 		self.assertIn("Get Outstanding Invoices", script)
 		self.assertIn("outstanding_invoices", script)
 		self.assertNotIn('hero_allocation_basis = "Payment"', script)
@@ -558,6 +568,495 @@ class TestMultiCurrencyPayment(unittest.TestCase):
 		self.assertIn('"account"', install)
 		self.assertFalse((PACKAGE / "doctype" / "hero_multi_currency_payment").exists())
 		self.assertFalse((PACKAGE / "doctype" / "hero_multi_currency_allocation").exists())
+
+
+class TestTaxesAndDeductions(unittest.TestCase):
+	"""Taxes, deductions, and exchange differences stay on separate ledger lines."""
+
+	def test_php_customer_receipt_has_no_tax_or_exchange_line(self):
+		result = prepare_payment(
+			_customer(payment_currency="PHP", payment_exchange_rate=1, bank_account="Bank PHP", paid_amount=1000),
+			[_php_invoice("SINV-PHP", 1000)],
+		)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assertEqual(result["difference_amount"], 0)
+		self.assertEqual([row["account"] for row in result["accounts"]], ["Debtors PHP", "Bank PHP"])
+		self.assertEqual(result["accounts"][0]["credit"], 1000)
+		self.assertEqual(result["accounts"][-1]["debit"], 1000)
+		self.assert_ledger(result)
+
+	def test_php_supplier_payment_has_no_tax_or_exchange_line(self):
+		result = prepare_payment(
+			_payment(
+				payment_currency="PHP",
+				payment_exchange_rate=1,
+				bank_account="Bank PHP",
+				paid_amount=1000,
+			),
+			[_php_invoice("PINV-PHP", 1000, doctype="Purchase Invoice", account="Creditors PHP")],
+		)
+		self.assertEqual(result["accounts"][0]["debit"], 1000)
+		self.assertEqual(result["accounts"][-1]["credit"], 1000)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
+	def test_usd_invoice_on_a_php_receivable_books_the_historical_value(self):
+		result = prepare_payment(
+			_customer(paid_amount=100, payment_exchange_rate=60),
+			[_usd_on_php("SINV-USD", 100, booked=58, payment=60)],
+		)
+		party = result["accounts"][0]
+		self.assertEqual(party["credit_in_account_currency"], 5800)
+		self.assertEqual(party["credit"], 5800)
+		self.assertEqual(party["reference_name"], "SINV-USD")
+		self.assertEqual(result["exchange_gain_loss"], 200)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assert_ledger(result)
+
+	def test_usd_invoice_on_a_php_payable_books_the_historical_value(self):
+		result = prepare_payment(
+			_payment(paid_amount=100, payment_exchange_rate=60),
+			[_usd_on_php("PINV-USD", 100, booked=58, payment=60, doctype="Purchase Invoice", account="Creditors PHP")],
+		)
+		self.assertEqual(result["accounts"][0]["debit"], 5800)
+		self.assertEqual(result["exchange_gain_loss"], -200)
+		self.assert_ledger(result)
+
+	def test_five_invoice_receipt_with_gross_creditable_withholding_tax(self):
+		result = prepare_payment(
+			_customer(paid_amount=7610, payment_exchange_rate="64.15", taxes=[_cwt(1000)]),
+			_five_invoices(),
+		)
+		self.assertEqual(result["paid_amount"], 7610)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assertEqual(result["difference_amount"], 0)
+		self.assertEqual(result["exchange_gain_loss"], 39572)
+		self.assertEqual(result["base_paid_amount"], 488181.5)
+		self.assertEqual(result["exclusive_tax_base"], -1000)
+		self.assertEqual(_party_base(result), Decimal("448609.50"))
+		bank = _net(result, "BDO USD")
+		self.assertEqual(bank["debit"] - bank["credit"], Decimal("487181.50"))
+		self.assertEqual(bank["debit_ccy"] - bank["credit_ccy"], Decimal("7594.41"))
+		tax = _single(result, "Creditable Tax Withheld")
+		self.assertEqual(tax["debit"], 1000)
+		self.assertEqual(tax["reference_name"], "")
+		self.assertEqual(len([row for row in result["accounts"] if row["account"] == "Exchange Gain/Loss"]), 1)
+		self.assert_ledger(result)
+		self.assert_no_tax_on_the_invoice(result)
+
+	def test_entering_the_net_bank_amount_is_rejected_when_the_tax_is_exclusive(self):
+		with self.assertRaises(MultiCurrencyPaymentError) as caught:
+			prepare_payment(
+				_customer(paid_amount=7594.41, payment_exchange_rate="64.15", taxes=[_cwt(1000)]),
+				_five_invoices(),
+			)
+		self.assertIn("less than the allocated total", str(caught.exception))
+		self.assertIn("before the tax", str(caught.exception))
+
+	def test_included_withholding_uses_the_net_amount_received(self):
+		result = prepare_payment(
+			_customer(payment_exchange_rate="64.15", taxes=[_cwt(1000, included=1)]),
+			_five_invoices(),
+		)
+		self.assertEqual(result["paid_amount"], 7594.41)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assertEqual(result["accounts"][-1]["debit"], 487181.4)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["debit"], 1000)
+		self.assertEqual(result["exchange_gain_loss"], 39571.9)
+		self.assertNotIn("tax_bank", [row.get("row_type") for row in result["accounts"]])
+		self.assert_ledger(result)
+
+	def test_supplier_withholding_reduces_the_bank_credit(self):
+		result = prepare_payment(
+			_payment(paid_amount=100, taxes=[_cwt(560, account="Withholding Tax Payable")]),
+			[_usd_on_php("PINV-USD", 100, booked=56, payment=56, doctype="Purchase Invoice", account="Creditors PHP")],
+		)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assertEqual(_single(result, "Withholding Tax Payable")["credit"], 560)
+		self.assertEqual(_net(result, "Bank USD")["credit"] - _net(result, "Bank USD")["debit"], Decimal("5040"))
+		self.assertEqual(result["accounts"][0]["debit"], 5600)
+		self.assert_ledger(result)
+
+	def test_foreign_receipt_with_a_bank_charge_does_not_become_an_advance(self):
+		result = prepare_payment(
+			_customer(payment_exchange_rate=60, deductions=[_deduction("Bank Charges", 560)]),
+			[_usd_on_php("SINV-USD", 100, booked=58, payment=60)],
+		)
+		self.assertEqual(result["paid_amount"], 90.67)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assertEqual(_single(result, "Bank Charges")["debit"], 560)
+		self.assertEqual(result["exchange_gain_loss"], 200.2)
+		self.assertIsNone(result["advance"])
+		self.assert_ledger(result)
+
+	def test_foreign_payment_with_a_bank_charge_increases_the_bank_amount(self):
+		result = prepare_payment(
+			_payment(deductions=[_deduction("Bank Charges", 560)]),
+			[_usd_on_php("PINV-USD", 100, booked=56, payment=56, doctype="Purchase Invoice", account="Creditors PHP")],
+		)
+		self.assertEqual(result["paid_amount"], 110)
+		self.assertEqual(result["accounts"][-1]["credit"], 6160)
+		self.assertEqual(_single(result, "Bank Charges")["debit"], 560)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
+	def test_several_tax_rows_post_once_each(self):
+		result = prepare_payment(
+			_customer(
+				paid_amount=100,
+				taxes=[
+					_cwt(100, account="Creditable Tax Withheld"),
+					{
+						"charge_type": "On Paid Amount",
+						"account": "Documentary Stamp",
+						"add_deduct_tax": "Add",
+						"rate": 10,
+						"account_currency": "PHP",
+						"cost_center": "Main",
+					},
+				],
+			),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["debit"], 100)
+		self.assertEqual(_single(result, "Documentary Stamp")["credit"], 560)
+		self.assertEqual(result["base_total_taxes_and_charges"], 460)
+		self.assert_ledger(result)
+
+	def test_previous_row_tax_uses_the_earlier_amount(self):
+		rows = calculate_taxes(
+			[
+				{"charge_type": "Actual", "account": "First", "tax_amount": 1000, "cost_center": "Main"},
+				{
+					"charge_type": "On Previous Row Amount",
+					"account": "Second",
+					"rate": 10,
+					"add_deduct_tax": "Deduct",
+					"cost_center": "Main",
+				},
+			],
+			Decimal("5000"),
+			"PHP",
+			"Main",
+		)
+		self.assertEqual([row["tax_amount"] for row in rows], [1000, 100])
+		self.assertEqual(rows[1]["add_deduct"], "Deduct")
+
+	def test_several_deductions_stay_manual(self):
+		result = prepare_payment(
+			_customer(
+				paid_amount=100,
+				deductions=[_deduction("Bank Charges", 10), _deduction("Write Off", -10)],
+			),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(result["unallocated_amount"], 0)
+		self.assertEqual(_single(result, "Bank Charges")["debit"], 10)
+		self.assertEqual(_single(result, "Write Off")["credit"], 10)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
+	def test_taxes_and_deductions_together(self):
+		result = prepare_payment(
+			_customer(paid_amount=100, taxes=[_cwt(100)], deductions=[_deduction("Bank Charges", 56)]),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(result["paid_amount"], 100)
+		self.assertEqual(result["unallocated_amount"], 1)
+		self.assertEqual(result["advance"]["amount"], 56)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["debit"], 100)
+		self.assertEqual(_single(result, "Bank Charges")["debit"], 56)
+		self.assert_ledger(result)
+
+	def test_invoices_keep_their_own_booked_rates(self):
+		result = prepare_payment(
+			_customer(paid_amount=300, payment_exchange_rate=60, taxes=[_cwt(100)]),
+			[
+				_usd_on_php("SINV-A", 100, booked=50, payment=60),
+				_usd_on_php("SINV-B", 200, booked=55, payment=60),
+			],
+		)
+		self.assertEqual(_party_base(result), Decimal("16000"))
+		self.assertEqual(result["exchange_gain_loss"], 2000)
+		self.assertEqual(len({row["reference_name"] for row in result["accounts"] if row["reference_name"]}), 2)
+		self.assert_ledger(result)
+
+	def test_one_party_account_can_clear_several_invoices(self):
+		result = prepare_payment(
+			_customer(paid_amount=7610, payment_exchange_rate="64.15", taxes=[_cwt(100)]),
+			_five_invoices(),
+		)
+		parties = [row for row in result["accounts"] if row["reference_name"]]
+		self.assertEqual({row["account"] for row in parties}, {"Trade Receivables"})
+		self.assertEqual(len(parties), 5)
+		self.assert_ledger(result)
+
+	def test_different_party_accounts_share_one_tax(self):
+		result = prepare_payment(
+			_customer(paid_amount=200, taxes=[_cwt(100)]),
+			[
+				_usd_on_php("SINV-A", 100, booked=56, payment=56, account="Debtors A"),
+				_usd_on_php("SINV-B", 100, booked=56, payment=56, account="Debtors B"),
+			],
+		)
+		self.assertEqual(
+			sorted(row["account"] for row in result["accounts"] if row["reference_name"]),
+			["Debtors A", "Debtors B"],
+		)
+		self.assertEqual(len([row for row in result["accounts"] if row["account"] == "Creditable Tax Withheld"]), 1)
+		self.assert_ledger(result)
+
+	def test_one_bank_clears_more_than_one_invoice_currency_with_a_tax(self):
+		result = prepare_payment(
+			_payment(
+				paid_amount=892.86,
+				taxes=[
+					{
+						"charge_type": "Actual",
+						"account": "Withholding Tax Payable",
+						"add_deduct_tax": "Deduct",
+						"tax_amount": 100,
+						"account_currency": "PHP",
+						"cost_center": "Main",
+					}
+				],
+			),
+			[
+				_invoice("PINV-USD", "USD", "Creditors USD", 500, booked_rate=55, payment_rate=56),
+				_invoice("PINV-PHP", "PHP", "Creditors PHP", 10000, booked_rate=1, payment_rate=1),
+				_invoice("PINV-EUR", "EUR", "Creditors EUR", 200, booked_rate=58, payment_rate=60),
+			],
+		)
+		self.assertEqual(_single(result, "Withholding Tax Payable")["credit"], 100)
+		self.assertEqual(result["exchange_gain_loss"], -900.16)
+		self.assert_ledger(result)
+
+	def test_partial_settlement_with_withholding_does_not_clear_the_open_balance(self):
+		row = _usd_on_php("SINV-USD", 50, booked=58, payment=60)
+		row["outstanding_amount"] = 100
+		result = prepare_payment(_customer(paid_amount=50, taxes=[_cwt(100)]), [row])
+		party = result["accounts"][0]
+		self.assertEqual(party["credit_in_account_currency"], 2900)
+		self.assertEqual(party["reference_name"], "SINV-USD")
+		self.assertEqual(result["allocations"][0]["allocated_invoice_amount"], 50)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["reference_name"], "")
+		self.assert_ledger(result)
+
+	def test_extra_customer_cash_is_an_advance_and_not_an_exchange_gain(self):
+		result = prepare_payment(
+			_customer(
+				paid_amount=110,
+				taxes=[_cwt(100)],
+				advance_account="Debtors PHP",
+				advance_account_currency="PHP",
+				advance_exchange_rate=1,
+			),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(result["unallocated_amount"], 10)
+		self.assertEqual(result["advance"]["base"], 560)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
+	def test_extra_supplier_cash_is_an_advance(self):
+		result = prepare_payment(
+			_payment(
+				paid_amount=120,
+				advance_account="Creditors USD",
+				advance_account_currency="USD",
+				deductions=[_deduction("Bank Charges", 560)],
+			),
+			[_invoice("PINV-USD", "USD", "Creditors USD", 100, booked_rate=56, payment_rate=56)],
+		)
+		self.assertEqual(result["unallocated_amount"], 10)
+		self.assertEqual(result["advance"]["amount"], 10)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assert_ledger(result)
+
+	def test_exchange_loss_is_not_a_withholding_line(self):
+		result = prepare_payment(
+			_customer(paid_amount=100, payment_exchange_rate=60, taxes=[_cwt(100)]),
+			[_usd_on_php("SINV-USD", 100, booked=70, payment=60)],
+		)
+		self.assertEqual(result["exchange_gain_loss"], -1000)
+		gain = _single(result, "Exchange Gain/Loss")
+		self.assertEqual(gain["debit"], 1000)
+		self.assertEqual(_single(result, "Creditable Tax Withheld")["debit"], 100)
+		self.assert_ledger(result)
+
+	def test_zero_exchange_difference_omits_the_exchange_line(self):
+		result = prepare_payment(
+			_customer(paid_amount=100, taxes=[_cwt(100)]),
+			[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+		)
+		self.assertEqual(result["exchange_gain_loss"], 0)
+		self.assertEqual(result["exchange_deduction_amount"], 0)
+		self.assertNotIn("Exchange Gain/Loss", [row["account"] for row in result["accounts"]])
+		self.assert_ledger(result)
+
+	def test_bank_currency_rounding_stays_on_the_exchange_line(self):
+		result = prepare_payment(
+			_customer(payment_exchange_rate="64.15", taxes=[_cwt(1000, included=1)]),
+			_five_invoices(),
+		)
+		self.assertEqual(result["exchange_gain_loss"], 39571.9)
+		self.assert_ledger(result)
+
+	def test_a_manual_exchange_deduction_is_kept_apart_from_the_calculated_one(self):
+		result = prepare_payment(
+			_customer(deductions=[_deduction("Exchange Gain/Loss", 56)]),
+			[_usd_on_php("SINV-USD", 100, booked=50, payment=56)],
+		)
+		exchange_lines = [row for row in result["accounts"] if row["account"] == "Exchange Gain/Loss"]
+		self.assertEqual(len(exchange_lines), 2)
+		self.assertEqual(sorted(row["debit"] or row["credit"] for row in exchange_lines), [56, 600])
+		self.assertEqual([row["is_exchange_gain_loss"] for row in result["deductions"]], [0])
+		self.assert_ledger(result)
+
+	def test_repeating_the_calculation_does_not_duplicate_the_exchange_row(self):
+		first = prepare_payment(
+			_customer(paid_amount=7610, payment_exchange_rate="64.15", taxes=[_cwt(1000)]),
+			_five_invoices(),
+		)
+		second = prepare_payment(
+			_customer(
+				paid_amount=7610,
+				payment_exchange_rate="64.15",
+				taxes=[_cwt(1000)],
+				deductions=[
+					{
+						"account": "Exchange Gain/Loss",
+						"amount": first["exchange_deduction_amount"],
+						"is_exchange_gain_loss": 1,
+						"cost_center": "Main",
+					}
+				],
+			),
+			_five_invoices(),
+		)
+		self.assertEqual(second["exchange_gain_loss"], first["exchange_gain_loss"])
+		self.assertEqual(second["accounts"], first["accounts"])
+		self.assertEqual(second["deductions"], [])
+		self.assertEqual(
+			len([row for row in second["accounts"] if row["account"] == "Exchange Gain/Loss"]),
+			1,
+		)
+
+	def test_the_same_input_previews_without_changing_the_result(self):
+		payment = _customer(paid_amount=7610, payment_exchange_rate="64.15", taxes=[_cwt(1000)])
+		rows = _five_invoices()
+		self.assertEqual(prepare_payment(payment, rows), prepare_payment(payment, rows))
+
+	def test_invalid_tax_currency_and_charge_type_are_rejected(self):
+		with self.assertRaises(MultiCurrencyPaymentError) as currency:
+			prepare_payment(
+				_customer(paid_amount=100, taxes=[_cwt(10, currency="USD")]),
+				[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+			)
+		self.assertIn("must be PHP", str(currency.exception))
+		with self.assertRaises(MultiCurrencyPaymentError) as charge:
+			calculate_taxes(
+				[{"charge_type": "On Net Total of Something", "account": "Tax", "tax_amount": 1}],
+				Decimal("10"),
+				"PHP",
+				"Main",
+			)
+		self.assertIn("Charge type", str(charge.exception))
+		with self.assertRaises(MultiCurrencyPaymentError) as short:
+			prepare_payment(
+				_customer(paid_amount=90),
+				[_usd_on_php("SINV-USD", 100, booked=56, payment=56)],
+			)
+		self.assertIn("less than the allocated total", str(short.exception))
+
+	def assert_ledger(self, result):
+		debit, credit = _balanced(result["accounts"])
+		self.assertEqual(debit, credit)
+		self.assertEqual(result["difference_amount"], 0)
+		bank_rows = [row for row in result["accounts"] if row.get("row_type") in ("bank", "tax_bank")]
+		self.assertEqual(bank_rows[-1]["row_type"], "bank")
+
+	def assert_no_tax_on_the_invoice(self, result):
+		for row in result["accounts"]:
+			if row.get("row_type") in ("tax", "tax_bank", "deduction") or row["account"] == "Exchange Gain/Loss":
+				self.assertFalse(row["reference_name"])
+
+
+def _customer(**overrides):
+	payment = _payment(
+		party_type="Customer",
+		party="Northwind",
+		bank_account="BDO USD",
+		advance_account="Debtors PHP",
+		advance_account_currency="PHP",
+		advance_exchange_rate=1,
+	)
+	payment.update(overrides)
+	return payment
+
+
+def _php_invoice(name, amount, doctype="Sales Invoice", account="Debtors PHP"):
+	return _invoice(name, "PHP", account, amount, booked_rate=1, payment_rate=1, doctype=doctype)
+
+
+def _usd_on_php(name, amount, booked, payment, doctype="Sales Invoice", account="Debtors PHP"):
+	row = _invoice(name, "USD", account, amount, booked_rate=booked, payment_rate=payment, doctype=doctype)
+	row["account_currency"] = "PHP"
+	row["allocated_invoice_amount"] = amount
+	return row
+
+
+def _five_invoices():
+	return [
+		_usd_on_php(name, amount, 58.95, 64.15, account="Trade Receivables")
+		for name, amount in (
+			("INV-MNL-00006712", 2010),
+			("INN-MNL-00001532", 1577),
+			("INV-MNL-00006881", 83),
+			("INN-MNL-00001535", 3743),
+			("INV-MNL-00006899", 197),
+		)
+	]
+
+
+def _cwt(amount, account="Creditable Tax Withheld", included=0, currency="PHP"):
+	return {
+		"charge_type": "Actual",
+		"account": account,
+		"add_deduct_tax": "Deduct",
+		"included_in_paid_amount": included,
+		"tax_amount": amount,
+		"account_currency": currency,
+		"cost_center": "Main",
+	}
+
+
+def _deduction(account, amount):
+	return {"account": account, "amount": amount, "cost_center": "Main", "account_currency": "PHP"}
+
+
+def _party_base(result):
+	return sum(
+		(Decimal(str(row["credit"] or row["debit"])) for row in result["accounts"] if row["reference_name"]),
+		Decimal(0),
+	)
+
+
+def _single(result, account):
+	rows = [row for row in result["accounts"] if row["account"] == account]
+	assert len(rows) == 1, rows
+	return rows[0]
+
+
+def _net(result, account):
+	rows = [row for row in result["accounts"] if row["account"] == account]
+	return {
+		"debit": sum((Decimal(str(row["debit"])) for row in rows), Decimal(0)),
+		"credit": sum((Decimal(str(row["credit"])) for row in rows), Decimal(0)),
+		"debit_ccy": sum((Decimal(str(row["debit_in_account_currency"])) for row in rows), Decimal(0)),
+		"credit_ccy": sum((Decimal(str(row["credit_in_account_currency"])) for row in rows), Decimal(0)),
+	}
 
 
 if __name__ == "__main__":

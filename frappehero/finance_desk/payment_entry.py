@@ -4,18 +4,22 @@
 """Let one Payment Entry clear invoices on more than one party account.
 
 ERPNext keeps a single paid-from or paid-to party account and posts exchange
-gain or loss in a follow-up journal. A payment that spans accounts posts each
-party line, the advance, the rate difference, and the bank line on the Payment
-Entry itself. A payment that stays on one account uses ERPNext unchanged.
+gain or loss in a follow-up journal. A payment that spans accounts, or whose
+invoice currency differs from the receivable or payable currency, posts each
+party line, the advance, taxes, deductions, the rate difference, and the bank
+line on the Payment Entry itself. A payment that stays on one account in that
+account's currency uses ERPNext unchanged.
 """
+
+import inspect
 
 import frappe
 from frappe import _
 from frappe.utils import flt
 
 from frappehero.finance_desk.multi_currency_payment import (
+	_needs_custom_allocation,
 	prepare_payment_entry,
-	uses_multiple_accounts,
 )
 from frappehero.flags import clean_text
 
@@ -40,6 +44,12 @@ class PaymentEntry(_base_class()):
 		self.set_exchange_rate()
 		self.validate_mandatory()
 		self.validate_reference_documents()
+		if not self._is_cancel():
+			self.flags.hero_payment = None
+			prepare_payment_entry(self)
+			_apply_tax_withholding(self)
+			self.flags.hero_payment = None
+			prepare_payment_entry(self)
 		self.set_amounts()
 		self.validate_amounts()
 		self.set_amounts_after_tax()
@@ -128,17 +138,22 @@ class PaymentEntry(_base_class()):
 		prepared = self._prepared_payment()
 		self.base_paid_amount = prepared["base_paid_amount"]
 		self.base_received_amount = prepared["base_paid_amount"]
-		self.difference_amount = 0
+		self.total_taxes_and_charges = prepared.get("total_taxes_and_charges") or 0
+		self.base_total_taxes_and_charges = prepared.get("base_total_taxes_and_charges") or 0
+		self.difference_amount = prepared.get("difference_amount") or 0
 		for row in self.get("references"):
 			row.exchange_gain_loss = 0
 
 	def set_amounts_after_tax(self):
 		if not self._uses_multiple_accounts():
 			return super().set_amounts_after_tax()
-		self.paid_amount_after_tax = self.paid_amount
-		self.received_amount_after_tax = self.received_amount
-		self.base_paid_amount_after_tax = self.base_paid_amount
-		self.base_received_amount_after_tax = self.base_received_amount
+		prepared = getattr(self.flags, "hero_payment", None) or {}
+		self.paid_amount_after_tax = prepared.get("paid_amount_after_tax", self.paid_amount)
+		self.received_amount_after_tax = prepared.get("received_amount_after_tax", self.received_amount)
+		self.base_paid_amount_after_tax = prepared.get("base_paid_amount_after_tax", self.base_paid_amount)
+		self.base_received_amount_after_tax = prepared.get(
+			"base_received_amount_after_tax", self.base_received_amount
+		)
 
 	def set_difference_amount(self):
 		if not self._uses_multiple_accounts():
@@ -153,6 +168,7 @@ class PaymentEntry(_base_class()):
 			self.setup_party_account_field()
 		self._set_bank_transaction_currency(prepared)
 		gl_entries = [self._gl_from_line(line, prepared) for line in prepared["accounts"]]
+		_add_regional_gl_entries(gl_entries, self)
 		self.set_transaction_currency_and_rate_in_gl_map(gl_entries)
 		return gl_entries
 
@@ -167,13 +183,20 @@ class PaymentEntry(_base_class()):
 			make_reverse_gl_entries(voucher_type=self.doctype, voucher_no=self.name)
 			cancel_exchange_gain_loss_journal(frappe._dict(doctype=self.doctype, name=self.name))
 			return
-		post_gl_entries(self.build_gl_map(), cancel=0, adv_adj=adv_adj)
+		# Keep the gross bank line and the tax offset as separate rows. Merging
+		# them would give the bank one exchange rate for two different rates.
+		kwargs = {"cancel": 0, "adv_adj": adv_adj}
+		if "merge_entries" in inspect.signature(post_gl_entries).parameters:
+			kwargs["merge_entries"] = False
+		post_gl_entries(self.build_gl_map(), **kwargs)
 
 	def _uses_multiple_accounts(self) -> bool:
 		meta = getattr(self, "meta", None)
 		if not meta or not meta.has_field("hero_multi_account"):
 			return False
-		return bool(self.get("hero_multi_account")) or uses_multiple_accounts(self)
+		if self.get("hero_multi_account"):
+			return True
+		return _needs_custom_allocation(self)
 
 	def _prepared_payment(self):
 		prepared = getattr(self.flags, "hero_payment", None)
@@ -213,6 +236,9 @@ class PaymentEntry(_base_class()):
 		cost_center = line.get("cost_center") or self.get("cost_center")
 		if cost_center:
 			payload["cost_center"] = cost_center
+		for fieldname in ("project", "branch", "department"):
+			if line.get(fieldname):
+				payload[fieldname] = line[fieldname]
 		if is_party:
 			payload["party_type"] = line.get("party_type")
 			payload["party"] = line.get("party")
@@ -229,6 +255,33 @@ class PaymentEntry(_base_class()):
 			payload["debit_in_transaction_currency"] = flt(flt(line["debit"]) / rate, precision)
 			payload["credit_in_transaction_currency"] = flt(flt(line["credit"]) / rate, precision)
 		return self.get_gl_dict(payload, account_currency=account_currency, item=self)
+
+
+def _apply_tax_withholding(doc):
+	"""Let ERPNext and the Philippine tax app add withholding rows, when present."""
+	for path in (
+		"erpnext.accounts.doctype.tax_withholding_entry.tax_withholding_entry",
+		"erpnext.accounts.doctype.tax_withholding_category.tax_withholding_category",
+	):
+		try:
+			if hasattr(frappe, "get_module"):
+				module = frappe.get_module(path)
+			else:
+				module = __import__(path, fromlist=["PaymentTaxWithholding"])
+		except Exception:
+			module = None
+		withholding = getattr(module, "PaymentTaxWithholding", None) if module else None
+		if withholding:
+			withholding(doc).on_validate()
+			return
+
+
+def _add_regional_gl_entries(gl_entries, doc):
+	try:
+		from erpnext.accounts.doctype.payment_entry.payment_entry import add_regional_gl_entries
+	except Exception:
+		return
+	add_regional_gl_entries(gl_entries, doc)
 
 
 def _reference_fields(party_type):

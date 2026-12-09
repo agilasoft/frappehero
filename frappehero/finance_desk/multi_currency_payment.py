@@ -10,6 +10,7 @@ from frappe import _
 
 from frappehero.finance_desk.multi_currency_payment_logic import (
 	MultiCurrencyPaymentError,
+	amount_after_exclusive_tax,
 	header_account,
 	paid_and_received,
 	party_side_amount,
@@ -53,8 +54,7 @@ def prepare_payment_entry(doc):
 		frappe.throw(_("Multiple accounts are available for customers and suppliers."))
 	_fill_missing_accounts(doc)
 	_fill_account_currencies(doc)
-	if doc.get("taxes") or _other_deductions(doc):
-		frappe.throw(_("Deductions and taxes stay on a payment that uses one account."))
+	_validate_adjustment_accounts(doc)
 	prepared = _prepare(doc)
 	_write(doc, prepared)
 	return prepared
@@ -223,16 +223,16 @@ def ledger(name, company):
 		frappe.throw(_("Account is required."))
 	if not frappe.db.exists("DocType", "Account"):
 		frappe.throw(_("Account is not available."))
-	row = frappe.db.get_value(
-		"Account",
-		name,
-		["name", "company", "account_currency", "is_group", "account_type"],
-		as_dict=True,
-	)
+	fields = ["name", "company", "account_currency", "is_group", "account_type"]
+	if frappe.get_meta("Account").has_field("disabled"):
+		fields.append("disabled")
+	row = frappe.db.get_value("Account", name, fields, as_dict=True)
 	if not row:
 		frappe.throw(_("Account {0} does not exist.").format(name))
 	if row.is_group:
 		frappe.throw(_("{0} is a group account.").format(row.name))
+	if row.get("disabled"):
+		frappe.throw(_("{0} is disabled.").format(row.name))
 	if row.company != company:
 		frappe.throw(_("{0} belongs to {1}, not {2}.").format(row.name, row.company, company))
 	if not row.account_currency:
@@ -295,6 +295,9 @@ def _prepare(doc):
 		bank_rate,
 		doc.get("cost_center"),
 		advance_account,
+		_tax_sources(doc),
+		_deduction_sources(doc),
+		_precision(doc),
 	)
 
 
@@ -312,6 +315,9 @@ def _result(
 	bank_rate,
 	cost_center=None,
 	advance_account_name=None,
+	taxes=None,
+	deductions=None,
+	precision=2,
 ):
 	account = party_ledger(party_account_name, company, party_type)
 	party_rate = 1
@@ -343,8 +349,11 @@ def _result(
 				"advance_exchange_rate": advance_rate,
 				"gain_loss_account": defaults.get("exchange_gain_loss_account"),
 				"cost_center": cost_center or defaults.get("cost_center"),
+				"taxes": taxes or [],
+				"deductions": deductions or [],
 			},
 			sources,
+			precision=precision or 2,
 		)
 	except MultiCurrencyPaymentError as exc:
 		frappe.throw(str(exc))
@@ -393,11 +402,26 @@ def _write(doc, prepared):
 	doc.received_amount = prepared["received_amount"]
 	doc.base_paid_amount = prepared["base_paid_amount"]
 	doc.base_received_amount = prepared["base_paid_amount"]
-	doc.paid_amount_after_tax = prepared["paid_amount"]
-	doc.received_amount_after_tax = prepared["received_amount"]
-	doc.base_paid_amount_after_tax = prepared["base_paid_amount"]
-	doc.base_received_amount_after_tax = prepared["base_paid_amount"]
-	doc.difference_amount = 0
+	exclusive = prepared.get("exclusive_tax_base") or 0
+	party_rate = prepared["party_exchange_rate"] or 1
+	bank_rate = prepared["bank_exchange_rate"] or 1
+	if doc.payment_type == "Pay":
+		paid_rate, received_rate = bank_rate, party_rate
+	else:
+		paid_rate, received_rate = party_rate, bank_rate
+	doc.paid_amount_after_tax = amount_after_exclusive_tax(prepared["paid_amount"], exclusive, paid_rate)
+	doc.received_amount_after_tax = amount_after_exclusive_tax(
+		prepared["received_amount"], exclusive, received_rate
+	)
+	doc.base_paid_amount_after_tax = amount_after_exclusive_tax(prepared["base_paid_amount"], exclusive, 1)
+	doc.base_received_amount_after_tax = amount_after_exclusive_tax(
+		prepared["base_paid_amount"], exclusive, 1
+	)
+	doc.total_taxes_and_charges = _party_tax_total(prepared)
+	doc.base_total_taxes_and_charges = prepared.get("base_total_taxes_and_charges") or 0
+	doc.difference_amount = prepared.get("difference_amount") or 0
+	_write_tax_amounts(doc, prepared)
+	_write_exchange_deduction(doc, prepared)
 	header = prepared["party_account"]
 	doc.total_allocated_amount = sum(
 		row["allocated_amount"] for row in prepared["allocations"] if row["account"] == header
@@ -408,7 +432,6 @@ def _write(doc, prepared):
 	advance = prepared.get("advance") or {}
 	doc.unallocated_amount = advance.get("amount") or 0 if advance.get("account") == header else 0
 	doc.hero_multi_account = prepared["multi_account"]
-	doc.deductions = [row for row in doc.get("deductions") or [] if not row.get("is_exchange_gain_loss")]
 	found = {(row["reference_doctype"], row["reference_name"]): row for row in prepared["allocations"]}
 	for row in doc.get("references") or []:
 		computed = found.get(
@@ -433,6 +456,11 @@ def _write(doc, prepared):
 		row.hero_bank_amount = computed["payment_amount"]
 		row.exchange_rate = computed["booked_rate"]
 		row.exchange_gain_loss = 0
+	prepared["total_taxes_and_charges"] = doc.total_taxes_and_charges
+	prepared["paid_amount_after_tax"] = doc.paid_amount_after_tax
+	prepared["received_amount_after_tax"] = doc.received_amount_after_tax
+	prepared["base_paid_amount_after_tax"] = doc.base_paid_amount_after_tax
+	prepared["base_received_amount_after_tax"] = doc.base_received_amount_after_tax
 	doc.flags.hero_payment = prepared
 
 
@@ -452,8 +480,32 @@ def _summary(doc):
 		"base_received_amount": doc.base_received_amount,
 		"difference_amount": doc.difference_amount,
 		"unallocated_amount": doc.unallocated_amount,
+		"total_taxes_and_charges": doc.get("total_taxes_and_charges"),
+		"base_total_taxes_and_charges": doc.get("base_total_taxes_and_charges"),
+		"paid_amount_after_tax": doc.get("paid_amount_after_tax"),
+		"received_amount_after_tax": doc.get("received_amount_after_tax"),
+		"base_paid_amount_after_tax": doc.get("base_paid_amount_after_tax"),
+		"base_received_amount_after_tax": doc.get("base_received_amount_after_tax"),
 		"hero_multi_account": doc.hero_multi_account,
 		"exchange_gain_loss": prepared.get("exchange_gain_loss", 0),
+		"exchange_deduction_amount": prepared.get("exchange_deduction_amount", 0),
+		"gain_loss_account": prepared.get("gain_loss_account"),
+		"cost_center": prepared.get("cost_center"),
+		"taxes": [
+			{
+				"idx": row.get("idx"),
+				"account_head": row.get("account_head"),
+				"charge_type": row.get("charge_type"),
+				"add_deduct_tax": row.get("add_deduct_tax"),
+				"included_in_paid_amount": row.get("included_in_paid_amount"),
+				"rate": row.get("rate"),
+				"tax_amount": row.get("tax_amount"),
+				"base_tax_amount": row.get("base_tax_amount"),
+				"total": row.get("total"),
+				"base_total": row.get("base_total"),
+			}
+			for row in doc.get("taxes") or []
+		],
 		"references": [
 			{
 				"reference_doctype": row.reference_doctype,
@@ -752,8 +804,156 @@ def _reference_accounts(doc):
 	return names
 
 
-def _other_deductions(doc):
-	return any(not row.get("is_exchange_gain_loss") for row in doc.get("deductions") or [])
+def _party_tax_total(prepared):
+	signed = prepared.get("base_total_taxes_and_charges") or 0
+	rate = prepared.get("party_exchange_rate") or 1
+	return amount_after_exclusive_tax(0, signed, rate)
+
+
+def _precision(doc):
+	method = getattr(doc, "precision", None)
+	if not callable(method):
+		return 2
+	try:
+		value = int(method("paid_amount"))
+	except (TypeError, ValueError):
+		return 2
+	return value if value >= 0 else 2
+
+
+def _validate_adjustment_accounts(doc):
+	for tax in _tax_sources(doc):
+		if tax["account"]:
+			ledger(tax["account"], doc.company)
+	for deduction in _deduction_sources(doc):
+		if deduction["account"]:
+			ledger(deduction["account"], doc.company)
+
+
+def _tax_sources(doc):
+	rows = []
+	for index, tax in enumerate(doc.get("taxes") or [], start=1):
+		account = clean_text(tax.get("account_head"))
+		charge = clean_text(tax.get("charge_type")) or "Actual"
+		if not account and not _positive(tax.get("tax_amount")) and not _positive(tax.get("rate")):
+			if charge == "Actual":
+				continue
+		rows.append(
+			{
+				"idx": tax.get("idx") or index,
+				"charge_type": charge,
+				"account": account,
+				"account_head": account,
+				"account_currency": clean_text(tax.get("account_currency")),
+				"add_deduct_tax": clean_text(tax.get("add_deduct_tax")) or "Add",
+				"included_in_paid_amount": tax.get("included_in_paid_amount"),
+				"rate": tax.get("rate"),
+				"tax_amount": tax.get("tax_amount"),
+				"row_id": tax.get("row_id"),
+				"cost_center": clean_text(tax.get("cost_center")) or clean_text(doc.get("cost_center")),
+				"project": clean_text(tax.get("project")),
+				"branch": clean_text(tax.get("branch")),
+			}
+		)
+	return rows
+
+
+def _deduction_sources(doc):
+	rows = []
+	for deduction in doc.get("deductions") or []:
+		if _exchange_row(deduction):
+			continue
+		account = clean_text(deduction.get("account"))
+		if not account and not deduction.get("amount"):
+			continue
+		rows.append(
+			{
+				"account": account,
+				"account_currency": clean_text(deduction.get("account_currency")),
+				"amount": deduction.get("amount"),
+				"cost_center": clean_text(deduction.get("cost_center")) or clean_text(doc.get("cost_center")),
+				"project": clean_text(deduction.get("project")),
+				"branch": clean_text(deduction.get("branch")),
+				"is_exchange_gain_loss": 0,
+			}
+		)
+	return rows
+
+
+def _write_tax_amounts(doc, prepared):
+	by_index = {row["idx"]: row for row in prepared.get("taxes") or []}
+	seen = 0
+	for index, tax in enumerate(doc.get("taxes") or [], start=1):
+		computed = by_index.get(tax.get("idx") or index)
+		if computed is None and seen < len(prepared.get("taxes") or []):
+			computed = prepared["taxes"][seen]
+		if not computed:
+			continue
+		seen += 1
+		tax.tax_amount = computed["tax_amount"]
+		tax.base_tax_amount = computed["base_tax_amount"]
+		tax.total = computed["total"]
+		tax.base_total = computed["base_total"]
+
+
+def _write_exchange_deduction(doc, prepared):
+	"""Replace the system exchange row and leave every other deduction in place.
+
+	The row is marked ``is_exchange_gain_loss``, which is how a later save tells
+	it from a deduction the user typed on the same account. The ledger posts the
+	exchange line from the allocation, not from this row, so the row is display.
+	"""
+	amount = prepared.get("exchange_deduction_amount") or 0
+	kept = [_child_payload(row) for row in doc.get("deductions") or [] if not _exchange_row(row)]
+	if hasattr(doc, "set") and hasattr(doc, "append"):
+		doc.set("deductions", [])
+		for row in kept:
+			doc.append("deductions", row)
+		if amount:
+			doc.append(
+				"deductions",
+				{
+					"account": prepared.get("gain_loss_account"),
+					"cost_center": prepared.get("cost_center") or doc.get("cost_center"),
+					"amount": amount,
+					"is_exchange_gain_loss": 1,
+				},
+			)
+		return
+	if amount:
+		kept.append(
+			{
+				"account": prepared.get("gain_loss_account"),
+				"cost_center": prepared.get("cost_center"),
+				"amount": amount,
+				"is_exchange_gain_loss": 1,
+			}
+		)
+	doc.deductions = kept
+
+
+def _child_payload(row):
+	if hasattr(row, "as_dict"):
+		payload = row.as_dict()
+		for key in (
+			"name",
+			"owner",
+			"creation",
+			"modified",
+			"modified_by",
+			"docstatus",
+			"idx",
+			"parent",
+			"parentfield",
+			"parenttype",
+		):
+			payload.pop(key, None)
+		return payload
+	return row
+
+
+def _exchange_row(row):
+	return row.get("is_exchange_gain_loss") not in (None, False, "", 0, "0")
 
 
 def _should_allocate(doc) -> bool:
@@ -823,10 +1023,13 @@ def _as_payment(payment_type, prepared):
 		"received_amount": prepared["received_amount"],
 		"base_paid_amount": prepared["base_paid_amount"],
 		"base_received_amount": prepared["base_paid_amount"],
-		"difference_amount": 0,
+		"difference_amount": prepared.get("difference_amount") or 0,
 		"unallocated_amount": advance.get("amount") or 0,
+		"total_taxes_and_charges": prepared.get("base_total_taxes_and_charges") or 0,
+		"base_total_taxes_and_charges": prepared.get("base_total_taxes_and_charges") or 0,
 		"hero_multi_account": prepared["multi_account"],
 		"exchange_gain_loss": prepared["exchange_gain_loss"],
+		"exchange_deduction_amount": prepared.get("exchange_deduction_amount") or 0,
 		"references": [
 			{
 				"reference_doctype": row["reference_doctype"],
