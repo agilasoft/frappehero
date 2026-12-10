@@ -39,7 +39,8 @@ def load_invoice_dispute_tab(
 
 	A submitted invoice uses its own customer, company, and credit-note flags.
 	A draft uses the values on the form. Holds are read with the invoice, so a
-	reader of the invoice can see them.
+	reader of the invoice can see them. Credit figures are only returned for a
+	customer and company the caller can read; reading the invoice is not enough.
 	"""
 	invoice = clean_text(sales_invoice)
 	doc = None
@@ -61,11 +62,13 @@ def load_invoice_dispute_tab(
 				return_against = doc.get("return_against")
 	else:
 		invoice = ""
-		customer = clean_text(customer)
-		company = clean_text(company)
-		if customer and not _can_read("Customer", customer):
-			customer = ""
-			company = ""
+	customer = clean_text(customer)
+	company = clean_text(company)
+	if customer and not _can_read("Customer", customer):
+		customer = ""
+		company = ""
+	if company and not _can_read("Company", company):
+		company = ""
 	limit, bypass = _credit_limit(customer, company)
 	return sales_invoice_dispute_tab(
 		customer=customer,
