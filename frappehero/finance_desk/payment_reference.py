@@ -51,7 +51,7 @@ def invoice_currency_for_references(references=None, party_type=None, party=None
 	if not frappe.has_permission("Payment Entry", ptype="read"):
 		frappe.throw(_("Not permitted to read payment references."), frappe.PermissionError)
 	rows = _rows(parse_payload(references, []))
-	return columns_for_references(rows, _sources(party_type, party, rows))
+	return columns_for_references(rows, _sources(party_type, party, rows, permitted_only=True))
 
 
 def _rows(references):
@@ -73,32 +73,32 @@ def _rows(references):
 	return rows
 
 
-def _sources(party_type, party, rows):
+def _sources(party_type, party, rows, permitted_only=False):
 	grouped = {}
 	for row in rows:
 		if row["reference_doctype"] and row["reference_name"]:
 			grouped.setdefault(row["reference_doctype"], set()).add(row["reference_name"])
 	sources = {}
 	for doctype, names in grouped.items():
-		for name, source in _sources_for(doctype, names, party_type, party).items():
+		for name, source in _sources_for(doctype, names, party_type, party, permitted_only).items():
 			sources[(doctype, name)] = source
 	return sources
 
 
-def _sources_for(doctype, names, party_type, party):
+def _sources_for(doctype, names, party_type, party, permitted_only=False):
 	names = [name for name in names if name]
 	if not names or not frappe.db.exists("DocType", doctype):
 		return {}
 	if doctype in _DOCUMENT_TYPES:
-		return _document_sources(doctype, names)
+		return _document_sources(doctype, names, permitted_only)
 	if doctype == "Journal Entry":
-		return _journal_sources(names, party_type, party)
+		return _journal_sources(names, party_type, party, permitted_only)
 	if doctype == "Dunning":
-		return _dunning_sources(names)
+		return _dunning_sources(names, permitted_only)
 	return {}
 
 
-def _document_sources(doctype, names):
+def _document_sources(doctype, names, permitted_only=False):
 	meta = frappe.get_meta(doctype)
 	if not meta.has_field("currency"):
 		return {}
@@ -110,12 +110,12 @@ def _document_sources(doctype, names):
 	if meta.has_field("conversion_rate"):
 		fields.append("conversion_rate")
 	found = {}
-	for row in _fetch(doctype, names, fields):
+	for row in _fetch(doctype, names, fields, permitted_only):
 		found[row.name] = source_from_document(row)
 	return found
 
 
-def _dunning_sources(names):
+def _dunning_sources(names, permitted_only=False):
 	meta = frappe.get_meta("Dunning")
 	has_currency = meta.has_field("currency")
 	fields = ["name"]
@@ -126,14 +126,18 @@ def _dunning_sources(names):
 	if meta.has_field("dunning_amount"):
 		fields.append("dunning_amount")
 	found = {}
-	for row in _fetch("Dunning", names, fields):
+	for row in _fetch("Dunning", names, fields, permitted_only):
 		found[row.name] = source_from_dunning(row, has_currency)
 	return found
 
 
-def _journal_sources(names, party_type, party):
+def _journal_sources(names, party_type, party, permitted_only=False):
 	if not frappe.db.exists("DocType", "Journal Entry Account"):
 		return {}
+	if permitted_only:
+		names = [row.name for row in _fetch("Journal Entry", names, ["name"], True)]
+		if not names:
+			return {}
 	lines = frappe.db.get_all(
 		"Journal Entry Account",
 		filters={"parent": ["in", names], "parenttype": "Journal Entry"},
@@ -153,7 +157,17 @@ def _journal_sources(names, party_type, party):
 	return {name: source_from_journal(grouped.get(name) or [], party_type, party) for name in names}
 
 
-def _fetch(doctype, names, fields):
+def _fetch(doctype, names, fields, permitted_only=False):
+	"""Rows for ``names``. ``permitted_only`` returns only those the caller may read."""
+	if permitted_only:
+		if not frappe.has_permission(doctype, ptype="read"):
+			return []
+		return frappe.get_list(
+			doctype,
+			filters={"name": ["in", names]},
+			fields=fields,
+			limit_page_length=0,
+		)
 	return frappe.db.get_all(
 		doctype,
 		filters={"name": ["in", names]},
