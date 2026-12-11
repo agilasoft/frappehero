@@ -116,9 +116,11 @@ scheduler_events = {
 # Collection Call logs a call against a customer, emails the statement, and
 # can draft a receipt or raise a claim, an incident, or a dispute.
 # Assigning a user to any document shares it with that user: read, write, and
-# share, plus submit when the DocType can be submitted. Frappe may then save a
-# read-only share for someone who could not already open the document. The
-# DocShare hook puts the assignment rights back before that row is written.
+# share, plus submit when the DocType can be submitted, limited to the rights the
+# signed-in user already holds on that document. Nothing is shared unless that
+# user may read and share it. Frappe may then save a read-only share for someone
+# who could not already open the document. The DocShare hook puts the checked
+# rights back before that row is written.
 # Administrator and Guest are skipped. Document sharing turned off in System
 # Settings leaves assignment unchanged. Closing the assignment leaves the share.
 # Sales Invoice, Purchase Invoice, and Payment Entry show one status pill.

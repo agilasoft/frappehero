@@ -5,10 +5,13 @@
 
 Every DocType uses the same ToDo row for an assignment. Creating that row shares
 the document with the assignee: read, write, and share, plus submit when the
-DocType can be submitted. Frappe's assign step may afterwards save a read-only
-share for someone who could not already open the document. The DocShare hook
-puts the assignment rights back before that save is written. A later edit of
-the share is left as it is.
+DocType can be submitted. The signed-in user can only pass on rights they hold
+on that document themselves, and must be allowed to read and share it; a right
+they lack is left off the share, and nothing is shared without read and share.
+Frappe's assign step may afterwards save a read-only share for someone who
+could not already open the document. The DocShare hook puts the checked rights
+back before that save is written, for the same user in the same request. A
+later edit of the share is left as it is.
 """
 
 import frappe
@@ -23,17 +26,25 @@ def share_assignment(doc, method=None):
 		return
 	if not _sharing_enabled():
 		return
-	meta = _assignable_meta(doc.get("reference_type"))
+	# Read the reference once. The permission checks and the share below all use
+	# these values, never the ToDo again.
+	reference_type = doc.get("reference_type")
+	reference_name = doc.get("reference_name")
+	allocated_to = doc.get("allocated_to")
+	status = doc.get("status")
+	meta = _assignable_meta(reference_type)
 	if not meta:
 		return
-	reference_name = doc.get("reference_name")
-	if not reference_name or not frappe.db.exists(meta.name, reference_name):
+	if not reference_name:
+		return
+	docname = reference_name if isinstance(reference_name, str) else str(reference_name)
+	if not frappe.db.exists(meta.name, docname):
 		return
 	rights = assignment_share(
-		doc.get("allocated_to"),
+		allocated_to,
 		meta.name,
-		reference_name,
-		doc.get("status"),
+		docname,
+		status,
 		meta.is_submittable,
 		sharing_enabled=1,
 	)
@@ -42,7 +53,14 @@ def share_assignment(doc, method=None):
 	# Share the document that was assigned. Cleaning is only for the decision
 	# above; the stored name is what Frappe will look up afterwards.
 	rights["doctype"] = meta.name
-	rights["docname"] = reference_name if isinstance(reference_name, str) else str(reference_name)
+	rights["docname"] = docname
+	granted_by = frappe.session.user
+	held = _held_rights(meta.name, docname, granted_by)
+	if not held:
+		return
+	for bit in ("write", "submit"):
+		rights[bit] = 1 if as_flag(rights.get(bit)) and held[bit] else 0
+	rights["granted_by"] = granted_by
 	_remember(rights)
 	current = _current_share(rights)
 	if current and not missing_share_rights(current, rights):
@@ -59,7 +77,7 @@ def keep_assignment_share(doc, method=None):
 	if _skip_request() or as_flag(doc.get("everyone")) or not doc.get("user"):
 		return
 	rights = _remembered(doc.get("share_doctype"), doc.get("share_name"), doc.get("user"))
-	if not rights:
+	if not rights or rights.get("granted_by") != frappe.session.user:
 		return
 	for bit, value in missing_share_rights(doc, rights).items():
 		doc.set(bit, value)
@@ -73,15 +91,27 @@ def _add_share(rights):
 		"submit": rights["submit"],
 		"share": rights["share"],
 		"everyone": 0,
-		"flags": {"ignore_share_permission": True},
 		"notify": 0,
 	}
 	# Recent Frappe exposes add_docshare. Older v15 accepts the same arguments
-	# on frappe.share.add, including the permission flag.
+	# on frappe.share.add. Both check that the signed-in user may share each
+	# right being granted.
 	add = getattr(frappe.share, "add_docshare", None)
 	if add:
 		return add(rights["doctype"], rights["docname"], **kwargs)
 	return frappe.share.add(rights["doctype"], rights["docname"], **kwargs)
+
+
+def _held_rights(doctype, docname, user):
+	"""Rights the user holds on the document, or None without read and share."""
+	held = {
+		bit: bool(frappe.has_permission(doctype, bit, doc=docname, user=user)) for bit in ("read", "share")
+	}
+	if not (held["read"] and held["share"]):
+		return None
+	for bit in ("write", "submit"):
+		held[bit] = bool(frappe.has_permission(doctype, bit, doc=docname, user=user))
+	return held
 
 
 def _current_share(rights):

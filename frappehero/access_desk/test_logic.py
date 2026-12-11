@@ -169,7 +169,8 @@ class TestReviewsDefaultsShares(unittest.TestCase):
 		source = (root / "access_desk" / "assign.py").read_text()
 		self.assertIn('"after_insert": "frappehero.access_desk.assign.share_assignment"', hooks)
 		self.assertIn('"before_save": "frappehero.access_desk.assign.keep_assignment_share"', hooks)
-		self.assertIn("ignore_share_permission", source)
+		self.assertNotIn("ignore_share_permission", source)
+		self.assertIn("has_permission", source)
 		self.assertIn("add_docshare", source)
 
 	def test_notifications_send_once_a_day(self):
