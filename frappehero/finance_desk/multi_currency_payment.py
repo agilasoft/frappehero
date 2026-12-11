@@ -105,13 +105,15 @@ def outstanding_invoices(
 		frappe.throw(_("Payment Type must be Pay or Receive."))
 	if not company or not party or not posting_date or not bank_name:
 		frappe.throw(_("Company, party, posting date, and bank account are required."))
+	_require_party_read(party_type, party)
 	defaults = company_defaults(company)
 	bank = bank_ledger(bank_name, company)
 	rate = exchange_rate(
 		bank.account_currency, defaults.default_currency, posting_date, payment_exchange_rate
 	)
 	doctype, party_field, account_field = _INVOICE_FIELDS[party_type]
-	invoices = frappe.get_all(
+	# get_list applies the caller's role, user, and company permissions; get_all does not.
+	invoices = frappe.get_list(
 		doctype,
 		filters={
 			"company": company,
@@ -593,10 +595,11 @@ def _fill_missing_accounts(doc):
 			continue
 		if clean_text(row.get("reference_doctype")) not in ("", expected):
 			continue
-		if not frappe.db.exists(expected, row.reference_name):
-			continue
 		account_field = _INVOICE_FIELDS[doc.party_type][2]
-		row.hero_account = frappe.db.get_value(expected, row.reference_name, account_field)
+		invoice = _invoice_row(expected, row.reference_name, [account_field], _permitted_only(doc))
+		if not invoice:
+			continue
+		row.hero_account = invoice.get(account_field)
 
 
 def _fill_account_currencies(doc):
@@ -674,7 +677,7 @@ def _source_from_row(doc, row, defaults):
 			"booked_rate": row.get("hero_booked_rate"),
 			"payment_rate": row.get("hero_payment_rate"),
 		}
-	invoice = _load_invoice(expected, reference_name, doc.company, doc.party)
+	invoice = _load_invoice(expected, reference_name, doc.company, doc.party, _permitted_only(doc))
 	chosen = clean_text(row.get("hero_account"))
 	if chosen and chosen != invoice["account"]:
 		frappe.throw(
@@ -744,16 +747,14 @@ def _invoice_rates(account_currency, company_currency, conversion_rate, payment_
 	return booked, row_rate
 
 
-def _load_invoice(doctype, name, company, party):
+def _load_invoice(doctype, name, company, party, permitted_only=False):
 	name = clean_text(name)
 	if not name:
 		frappe.throw(_("Each allocated row needs an invoice."))
 	party_field, account_field = next(
 		(fields[1], fields[2]) for fields in _INVOICE_FIELDS.values() if fields[0] == doctype
 	)
-	if not frappe.db.exists(doctype, name):
-		frappe.throw(_("{0} {1} does not exist.").format(doctype, name))
-	row = frappe.db.get_value(
+	row = _invoice_row(
 		doctype,
 		name,
 		[
@@ -766,8 +767,10 @@ def _load_invoice(doctype, name, company, party):
 			party_field,
 			account_field,
 		],
-		as_dict=True,
+		permitted_only,
 	)
+	if not row:
+		frappe.throw(_("{0} {1} does not exist.").format(doctype, name))
 	if row.company != company:
 		frappe.throw(_("{0} {1} belongs to {2}, not {3}.").format(doctype, name, row.company, company))
 	if int(row.docstatus or 0) != 1:
@@ -1118,3 +1121,30 @@ def _positive(value):
 def _require_payment_read():
 	if not frappe.has_permission("Payment Entry", ptype="read"):
 		frappe.throw(_("Not permitted to read payments."), frappe.PermissionError)
+
+
+def _require_party_read(party_type, party):
+	if not frappe.db.exists(party_type, party) or not frappe.has_permission(
+		party_type, ptype="read", doc=party
+	):
+		frappe.throw(_("Not permitted to read {0} {1}.").format(party_type, party), frappe.PermissionError)
+
+
+def _permitted_only(doc) -> bool:
+	"""A preview is built from the caller's dict, so its invoices are read as that caller."""
+	return bool(doc.flags.get("hero_preview"))
+
+
+def _invoice_row(doctype, name, fields, permitted_only):
+	"""Read one invoice row, or None when it is missing or the caller may not read it.
+
+	``permitted_only`` reads through ``get_list`` so role, user, and company
+	permissions decide which row comes back. A missing invoice and a hidden one
+	look the same to the caller.
+	"""
+	if permitted_only:
+		rows = frappe.get_list(doctype, filters={"name": name}, fields=fields, limit_page_length=1)
+		return rows[0] if rows else None
+	if not frappe.db.exists(doctype, name):
+		return None
+	return frappe.db.get_value(doctype, name, fields, as_dict=True)
