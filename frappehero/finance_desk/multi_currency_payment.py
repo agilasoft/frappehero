@@ -111,7 +111,7 @@ def outstanding_invoices(
 		bank.account_currency, defaults.default_currency, posting_date, payment_exchange_rate
 	)
 	doctype, party_field, account_field = _INVOICE_FIELDS[party_type]
-	invoices = frappe.get_all(
+	candidates = frappe.get_all(
 		doctype,
 		filters={
 			"company": company,
@@ -119,10 +119,20 @@ def outstanding_invoices(
 			party_field: party,
 			"outstanding_amount": [">", 0],
 		},
-		fields=["name", "currency", "conversion_rate", "outstanding_amount", account_field, "posting_date"],
+		fields=["name"],
 		order_by="posting_date asc, name asc",
 		limit_page_length=0,
 	)
+	invoices = []
+	for candidate in candidates:
+		invoice = _readable_invoice(doctype, candidate.name)
+		if invoice is None:
+			continue
+		if invoice.get("company") != company or int(invoice.get("docstatus") or 0) != 1:
+			continue
+		if clean_text(invoice.get(party_field)) != party or not _positive(invoice.get("outstanding_amount")):
+			continue
+		invoices.append(invoice)
 	if not invoices:
 		frappe.throw(_("There are no outstanding invoices for {0}.").format(party))
 	sources = []
@@ -589,14 +599,17 @@ def _fill_missing_accounts(doc):
 		if standard_account:
 			row.hero_account = standard_account
 			continue
-		if not clean_text(row.get("reference_name")):
+		name = clean_text(row.get("reference_name"))
+		if not name:
 			continue
+		row.reference_name = name
 		if clean_text(row.get("reference_doctype")) not in ("", expected):
 			continue
-		if not frappe.db.exists(expected, row.reference_name):
+		invoice = _readable_invoice(expected, name)
+		if invoice is None:
 			continue
 		account_field = _INVOICE_FIELDS[doc.party_type][2]
-		row.hero_account = frappe.db.get_value(expected, row.reference_name, account_field)
+		row.hero_account = invoice.get(account_field)
 
 
 def _fill_account_currencies(doc):
@@ -675,6 +688,12 @@ def _source_from_row(doc, row, defaults):
 			"payment_rate": row.get("hero_payment_rate"),
 		}
 	invoice = _load_invoice(expected, reference_name, doc.company, doc.party)
+	if invoice is None:
+		if doc.flags.get("hero_preview"):
+			return None
+		frappe.throw(
+			_("Not permitted to read {0} {1}.").format(expected, reference_name), frappe.PermissionError
+		)
 	chosen = clean_text(row.get("hero_account"))
 	if chosen and chosen != invoice["account"]:
 		frappe.throw(
@@ -744,31 +763,29 @@ def _invoice_rates(account_currency, company_currency, conversion_rate, payment_
 	return booked, row_rate
 
 
+def _readable_invoice(doctype, name):
+	"""Load an invoice once and return it only when the caller may read that document."""
+	name = clean_text(name)
+	if not name or not frappe.db.exists(doctype, name):
+		return None
+	invoice = frappe.get_doc(doctype, name)
+	if not frappe.has_permission(doctype, ptype="read", doc=invoice):
+		return None
+	return invoice
+
+
 def _load_invoice(doctype, name, company, party):
+	"""Return the invoice fields for a reference row, or None when the caller may not read it."""
 	name = clean_text(name)
 	if not name:
 		frappe.throw(_("Each allocated row needs an invoice."))
 	party_field, account_field = next(
 		(fields[1], fields[2]) for fields in _INVOICE_FIELDS.values() if fields[0] == doctype
 	)
-	if not frappe.db.exists(doctype, name):
-		frappe.throw(_("{0} {1} does not exist.").format(doctype, name))
-	row = frappe.db.get_value(
-		doctype,
-		name,
-		[
-			"name",
-			"company",
-			"docstatus",
-			"currency",
-			"conversion_rate",
-			"outstanding_amount",
-			party_field,
-			account_field,
-		],
-		as_dict=True,
-	)
-	if row.company != company:
+	row = _readable_invoice(doctype, name)
+	if row is None:
+		return None
+	if row.get("company") != company:
 		frappe.throw(_("{0} {1} belongs to {2}, not {3}.").format(doctype, name, row.company, company))
 	if int(row.docstatus or 0) != 1:
 		frappe.throw(_("{0} {1} is not submitted.").format(doctype, name))
