@@ -37,9 +37,13 @@ def get_queue(company: str | None = None, text: str | None = None, overdue_only=
 	company_name = clean_text(company)
 	if not company_name:
 		return {"rows": [], "summary": _empty_summary()}
+	_require_company(company_name)
 	invoices = receivable_invoices(company_name)
 	calls = _calls(company_name)
 	customers = _customer_rows(_ids(invoices, calls))
+	readable = {clean_text(row.get("name")) for row in customers}
+	invoices = [row for row in invoices if clean_text(row.get("customer")) in readable]
+	calls = [row for row in calls if clean_text(row.get("customer")) in readable]
 	current = today()
 	try:
 		rows = build_queue(
@@ -63,10 +67,10 @@ def get_client(company: str, customer: str) -> dict:
 	"""Credit, invoices, receipts, disputes, calls, and reports for one customer."""
 	_staff()
 	company_name, customer_name = _party(company, customer)
-	_require_customer(customer_name)
 	profile, phones, emails, address = _customer_file(customer_name)
 	invoices = [row for row in receivable_invoices(company_name, customer_name) if row["customer"] == customer_name]
 	disputes = _disputes(company_name, customer_name)
+	disputed_invoices = _disputed_invoices(company_name, customer_name)
 	current = today()
 	try:
 		aging = aging_rows(company_name, customer_name, current)
@@ -85,6 +89,9 @@ def get_client(company: str, customer: str) -> dict:
 		)
 	except (CollectionError, DisputeError) as exc:
 		frappe.throw(_(str(exc)))
+	for row in client.get("invoices") or []:
+		if row.get("sales_invoice") in disputed_invoices:
+			row["disputed"] = 1
 	return client
 
 
@@ -105,7 +112,6 @@ def save_call(
 	"""Log one collection call."""
 	_staff()
 	company_name, customer_name = _party(company, customer)
-	_require_customer(customer_name)
 	try:
 		fields = normalize_call(
 			{
@@ -127,7 +133,7 @@ def save_call(
 		frappe.throw(_(str(exc)))
 	doc = frappe.new_doc("Hero Collection Call")
 	_apply(doc, fields)
-	doc.insert(ignore_permissions=True)
+	doc.insert()
 	return _call_summary(doc)
 
 
@@ -136,7 +142,6 @@ def preview_statement(company: str, customer: str) -> dict:
 	"""The statement of account for the customer, including disputed lines."""
 	_staff()
 	company_name, customer_name = _party(company, customer)
-	_require_customer(customer_name)
 	try:
 		return statement_rows(company_name, customer_name)
 	except DisputeError as exc:
@@ -153,7 +158,7 @@ def send_statement(
 	"""Email the statement and, when a call is open, record who received it."""
 	_staff()
 	company_name, customer_name = _party(company, customer)
-	_require_customer(customer_name)
+	call = _writable_call(call_name, company_name, customer_name)
 	_profile, _phones, emails, _address = _customer_file(customer_name)
 	try:
 		statement = statement_rows(company_name, customer_name)
@@ -175,13 +180,8 @@ def send_statement(
 		message=notice["message"],
 		delayed=False,
 	)
-	if clean_text(call_name):
-		_stamp_call(
-			call_name,
-			company_name,
-			customer_name,
-			{"statement_sent_to": notice["recipient"], "statement_sent_on": now()},
-		)
+	if call:
+		_stamp_call(call, {"statement_sent_to": notice["recipient"], "statement_sent_on": now()})
 	return {"recipient": notice["recipient"], "amount_due": notice["amount_due"], "subject": notice["subject"]}
 
 
@@ -199,7 +199,7 @@ def create_report(
 	"""Create a claim or an incident. A claim that names one invoice can open a dispute."""
 	_staff()
 	company_name, customer_name = _party(company, customer)
-	_require_customer(customer_name)
+	call = _writable_call(call_name, company_name, customer_name)
 	invoice_name = _require_invoice(company_name, customer_name, sales_invoice, submitted=as_flag(raise_dispute))
 	try:
 		fields = normalize_report(
@@ -220,12 +220,12 @@ def create_report(
 		frappe.throw(_(str(exc)))
 	doc = frappe.new_doc("Hero Collection Report")
 	_apply(doc, fields)
-	doc.insert(ignore_permissions=True)
+	doc.insert()
 	dispute_name = ""
 	if as_flag(raise_dispute):
 		dispute_name = _raise_dispute(doc)
-	if clean_text(call_name):
-		_stamp_call(call_name, company_name, customer_name, {"collection_report": doc.name})
+	if call:
+		_stamp_call(call, {"collection_report": doc.name})
 	return _report_summary(doc, dispute_name)
 
 
@@ -244,7 +244,7 @@ def record_payment(
 	if not frappe.has_permission("Payment Entry", "create"):
 		frappe.throw(_("Not permitted."), frappe.PermissionError)
 	company_name, customer_name = _party(company, customer)
-	_require_customer(customer_name)
+	call = _writable_call(call_name, company_name, customer_name)
 	posted = clean_text(posting_date) or today()
 	selected = _selected_invoices(company_name, customer_name, parse_payload(invoices, []))
 	company_currency = _company_value(company_name, "default_currency")
@@ -285,8 +285,8 @@ def record_payment(
 			},
 		)
 	payment.insert()
-	if clean_text(call_name):
-		_stamp_call(call_name, company_name, customer_name, {"payment_entry": payment.name})
+	if call:
+		_stamp_call(call, {"payment_entry": payment.name})
 	return {
 		"name": payment.name,
 		"amount": allocation["amount"],
@@ -319,15 +319,25 @@ def _raise_dispute(doc) -> str:
 	return dispute["name"]
 
 
-def _stamp_call(name, company, customer, values) -> None:
+def _writable_call(call_name, company, customer):
+	"""The named call, loaded once, when the user may write it. Blank returns None."""
+	name = clean_text(call_name)
+	if not name:
+		return None
 	if not frappe.db.exists("Hero Collection Call", name):
 		frappe.throw(_("Collection call {0} was not found.").format(name))
 	doc = frappe.get_doc("Hero Collection Call", name)
 	if doc.company != company or doc.customer != customer:
 		frappe.throw(_("That call is for a different customer."))
+	if not frappe.has_permission("Hero Collection Call", "write", doc):
+		frappe.throw(_("Not permitted."), frappe.PermissionError)
+	return doc
+
+
+def _stamp_call(doc, values) -> None:
 	for key, value in values.items():
 		setattr(doc, key, value)
-	doc.save(ignore_permissions=True)
+	doc.save()
 
 
 def _require_invoice(company, customer, sales_invoice, submitted=False) -> str:
@@ -337,6 +347,8 @@ def _require_invoice(company, customer, sales_invoice, submitted=False) -> str:
 		return ""
 	if not frappe.db.exists("Sales Invoice", name):
 		frappe.throw(_("Sales Invoice {0} was not found.").format(name))
+	if not frappe.has_permission("Sales Invoice", "read", name):
+		frappe.throw(_("Not permitted."), frappe.PermissionError)
 	row = frappe.db.get_value("Sales Invoice", name, ["company", "customer", "docstatus"], as_dict=True)
 	try:
 		assert_invoice_for_customer(
@@ -360,7 +372,16 @@ def _party(company, customer):
 		frappe.throw(_("Company is required."))
 	if not customer_name:
 		frappe.throw(_("Customer is required."))
+	_require_company(company_name)
+	_require_customer(customer_name)
 	return company_name, customer_name
+
+
+def _require_company(company):
+	if not frappe.db.exists("Company", company):
+		frappe.throw(_("Company {0} was not found.").format(company))
+	if not frappe.has_permission("Company", "read", company):
+		frappe.throw(_("Not permitted."), frappe.PermissionError)
 
 
 def _require_customer(customer):
@@ -386,12 +407,11 @@ def _ids(invoices, calls):
 def _customer_rows(names) -> list:
 	if not names or not frappe.db.table_exists("Customer"):
 		return []
-	return frappe.get_all(
+	return frappe.get_list(
 		"Customer",
 		filters={"name": ["in", names]},
 		fields=["name", "customer_name", "customer_group", "territory", "disabled"],
 		limit_page_length=0,
-		ignore_permissions=True,
 	)
 
 
@@ -461,7 +481,7 @@ def _outstanding(invoices) -> float:
 def _payments(company, customer) -> list:
 	if not frappe.db.table_exists("Payment Entry"):
 		return []
-	return frappe.get_all(
+	return frappe.get_list(
 		"Payment Entry",
 		filters={
 			"docstatus": 1,
@@ -473,7 +493,6 @@ def _payments(company, customer) -> list:
 		fields=["name", "posting_date", "paid_amount", "mode_of_payment"],
 		order_by="posting_date desc",
 		limit=8,
-		ignore_permissions=True,
 	)
 
 
@@ -483,7 +502,7 @@ def _calls(company, customer=None) -> list:
 	filters = {"company": company}
 	if customer:
 		filters["customer"] = customer
-	return frappe.get_all(
+	return frappe.get_list(
 		"Hero Collection Call",
 		filters=filters,
 		fields=[
@@ -506,14 +525,13 @@ def _calls(company, customer=None) -> list:
 		],
 		order_by="call_datetime desc",
 		limit_page_length=0,
-		ignore_permissions=True,
 	)
 
 
 def _reports(company, customer) -> list:
 	if not frappe.db.table_exists("Hero Collection Report"):
 		return []
-	return frappe.get_all(
+	return frappe.get_list(
 		"Hero Collection Report",
 		filters={"company": company, "customer": customer},
 		fields=[
@@ -530,30 +548,29 @@ def _reports(company, customer) -> list:
 		],
 		order_by="report_date desc",
 		limit_page_length=0,
-		ignore_permissions=True,
 	)
 
 
 def _disputes(company, customer) -> list:
-	rows = open_dispute_rows(company, customer)
-	names = [row.name if hasattr(row, "name") else row.get("name") for row in rows]
-	names = [name for name in names if name]
-	reasons = {}
-	if names and frappe.db.table_exists("Hero Dispute"):
-		for row in frappe.get_all(
-			"Hero Dispute",
-			filters={"name": ["in", names]},
-			fields=["name", "reason"],
-			limit_page_length=0,
-			ignore_permissions=True,
-		):
-			reasons[row.name] = row.reason
-	enriched = []
-	for row in rows:
-		item = dict(row)
-		item["reason"] = reasons.get(item.get("name"), "")
-		enriched.append(item)
-	return enriched
+	"""Open disputes the user may read, with their reasons."""
+	if not frappe.db.table_exists("Hero Dispute") or not frappe.has_permission("Hero Dispute", "read"):
+		return []
+	rows = frappe.get_list(
+		"Hero Dispute",
+		filters={"status": "Open", "company": company, "customer": customer},
+		fields=["name", "sales_invoice", "status", "company", "customer", "reason"],
+		limit_page_length=0,
+	)
+	return [dict(row) for row in rows]
+
+
+def _disputed_invoices(company, customer) -> set:
+	"""Invoices under an open dispute. Only names the invoice, never the dispute."""
+	return {
+		clean_text(row.get("sales_invoice"))
+		for row in open_dispute_rows(company, customer)
+		if clean_text(row.get("sales_invoice"))
+	}
 
 
 def _selected_invoices(company, customer, picked) -> list:
@@ -569,12 +586,11 @@ def _selected_invoices(company, customer, picked) -> list:
 		return []
 	details = {}
 	if frappe.db.table_exists("Sales Invoice"):
-		for row in frappe.get_all(
+		for row in frappe.get_list(
 			"Sales Invoice",
 			filters={"name": ["in", wanted], "company": company, "customer": customer, "docstatus": 1},
 			fields=["name", "debit_to", "grand_total", "outstanding_amount", "due_date", "currency", "customer", "company"],
 			limit_page_length=0,
-			ignore_permissions=True,
 		):
 			details[row.name] = row
 	chosen = []

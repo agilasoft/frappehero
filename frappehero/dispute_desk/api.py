@@ -183,12 +183,11 @@ def receivable_invoices(company, customer=None, from_date=None, to_date=None, as
 	posting = _posting_filter(from_date, to_date, as_of)
 	if posting:
 		filters["posting_date"] = posting
-	rows = frappe.get_all(
+	rows = frappe.get_list(
 		"Sales Invoice",
 		filters=filters,
 		fields=["name", "customer", "company", "posting_date", "due_date", "outstanding_amount"],
 		limit_page_length=0,
-		ignore_permissions=True,
 	)
 	return [
 		{
