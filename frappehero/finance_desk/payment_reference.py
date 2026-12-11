@@ -109,10 +109,7 @@ def _document_sources(doctype, names):
 		fields.append("grand_total")
 	if meta.has_field("conversion_rate"):
 		fields.append("conversion_rate")
-	found = {}
-	for row in _fetch(doctype, names, fields):
-		found[row.name] = source_from_document(row)
-	return found
+	return {name: source_from_document(row) for name, row in _fetch(doctype, names, fields).items()}
 
 
 def _dunning_sources(names):
@@ -125,41 +122,47 @@ def _dunning_sources(names):
 		fields.append("grand_total")
 	if meta.has_field("dunning_amount"):
 		fields.append("dunning_amount")
-	found = {}
-	for row in _fetch("Dunning", names, fields):
-		found[row.name] = source_from_dunning(row, has_currency)
-	return found
+	return {
+		name: source_from_dunning(row, has_currency) for name, row in _fetch("Dunning", names, fields).items()
+	}
+
+
+_JOURNAL_LINE_FIELDS = (
+	"party_type",
+	"party",
+	"account_currency",
+	"debit_in_account_currency",
+	"credit_in_account_currency",
+)
 
 
 def _journal_sources(names, party_type, party):
 	if not frappe.db.exists("DocType", "Journal Entry Account"):
 		return {}
-	lines = frappe.db.get_all(
-		"Journal Entry Account",
-		filters={"parent": ["in", names], "parenttype": "Journal Entry"},
-		fields=[
-			"parent",
-			"party_type",
-			"party",
-			"account_currency",
-			"debit_in_account_currency",
-			"credit_in_account_currency",
-		],
-		limit_page_length=0,
-	)
-	grouped = {name: [] for name in names}
-	for line in lines:
-		grouped.setdefault(line.parent, []).append(line)
-	return {name: source_from_journal(grouped.get(name) or [], party_type, party) for name in names}
+	found = {}
+	for doc in _readable_docs("Journal Entry", names):
+		lines = [
+			{field: line.get(field) for field in _JOURNAL_LINE_FIELDS} for line in doc.get("accounts") or []
+		]
+		found[doc.name] = source_from_journal(lines, party_type, party)
+	return found
 
 
 def _fetch(doctype, names, fields):
-	return frappe.db.get_all(
-		doctype,
-		filters={"name": ["in", names]},
-		fields=fields,
-		limit_page_length=0,
-	)
+	return {doc.name: {field: doc.get(field) for field in fields} for doc in _readable_docs(doctype, names)}
+
+
+def _readable_docs(doctype, names):
+	"""Load each document once; callers must read values only from the object checked here."""
+	docs = []
+	for name in sorted(set(names)):
+		try:
+			doc = frappe.get_doc(doctype, name)
+		except frappe.DoesNotExistError:
+			continue
+		if doc.has_permission("read"):
+			docs.append(doc)
+	return docs
 
 
 def _ready():
