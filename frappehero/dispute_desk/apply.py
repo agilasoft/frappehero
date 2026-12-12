@@ -20,12 +20,91 @@ def collect_actions(sales_invoice) -> list[dict]:
 	return actions
 
 
-def apply_releases(dispute) -> None:
-	"""Deactivate recorded actions. Submitted documents are not cancelled."""
+def plan_releases(dispute) -> list[tuple]:
+	"""Check every release against the disputed invoice and return what to write.
+
+	Each target is bound by name here, after the source is shown to belong to
+	the disputed invoice and the session user is shown to have write access to
+	that document. ``apply_releases`` writes only these names.
+	"""
+	invoice = clean_text(dispute.sales_invoice)
+	plan = []
+	invoice_doc = None
+	dunnings = None
 	for row in dispute.releases or []:
-		_deactivate_action(row, dispute.name)
-		_resolve_dunning(row)
-		_clear_hold(row)
+		action = clean_text(row.invoice_action)
+		if action and frappe.db.exists("Hero Invoice Action", action):
+			if clean_text(frappe.db.get_value("Hero Invoice Action", action, "sales_invoice")) != invoice:
+				_refuse(_("Invoice action {0} does not belong to {1}.").format(action, invoice))
+			plan.append(("Hero Invoice Action", action, None))
+		source_doctype = clean_text(row.source_doctype)
+		source_name = clean_text(row.source_name)
+		if source_doctype == "Dunning" and source_name:
+			if dunnings is None:
+				dunnings = _dunning_names(invoice)
+			if source_name not in dunnings:
+				_refuse(_("Dunning {0} does not cover {1}.").format(source_name, invoice))
+			if not frappe.db.exists("Dunning", source_name):
+				continue
+			if not frappe.get_meta("Dunning").has_field("status"):
+				continue
+			doc = frappe.get_doc("Dunning", source_name)
+			if clean_text(doc.get("status")) in {"Resolved", "Cancelled"}:
+				continue
+			_require_write(doc)
+			plan.append(("Dunning", doc.name, "status"))
+			continue
+		if clean_text(row.action_kind) != "Hold" or source_doctype != "Sales Invoice":
+			continue
+		fieldname = clean_text(row.previous_state)
+		if fieldname not in HOLD_FIELDS:
+			continue
+		if source_name != invoice:
+			_refuse(_("A hold on {0} cannot be released by a dispute on {1}.").format(source_name, invoice))
+		if not frappe.get_meta("Sales Invoice").has_field(fieldname):
+			continue
+		if invoice_doc is None:
+			if not frappe.db.exists("Sales Invoice", invoice):
+				continue
+			invoice_doc = frappe.get_doc("Sales Invoice", invoice)
+			_require_write(invoice_doc)
+		plan.append(("Sales Invoice", invoice_doc.name, fieldname))
+	return plan
+
+
+def apply_releases(dispute, plan=None) -> None:
+	"""Deactivate recorded actions. Submitted documents are not cancelled."""
+	if plan is None:
+		plan = plan_releases(dispute)
+	for doctype, name, fieldname in plan:
+		if doctype == "Hero Invoice Action":
+			frappe.db.set_value(doctype, name, {"active": 0, "dispute": dispute.name}, update_modified=True)
+		elif doctype == "Dunning":
+			frappe.db.set_value(doctype, name, fieldname, "Resolved", update_modified=True)
+		elif doctype == "Sales Invoice":
+			frappe.db.set_value(doctype, name, fieldname, 0, update_modified=False)
+
+
+def assert_action_source(sales_invoice, source_doctype, source_name) -> None:
+	"""A hold or dunning action must name the invoice it is registered on."""
+	invoice = clean_text(sales_invoice)
+	doctype = clean_text(source_doctype)
+	name = clean_text(source_name)
+	if not name:
+		return
+	if doctype == "Sales Invoice" and name != invoice:
+		frappe.throw(_("The source invoice must be {0}.").format(invoice))
+	if doctype == "Dunning" and name not in _dunning_names(invoice):
+		frappe.throw(_("Dunning {0} does not cover {1}.").format(name, invoice))
+
+
+def _require_write(doc) -> None:
+	if not frappe.has_permission(doc.doctype, "write", doc):
+		_refuse(_("Not permitted to change {0} {1}.").format(doc.doctype, doc.name))
+
+
+def _refuse(message) -> None:
+	frappe.throw(message, frappe.PermissionError)
 
 
 def load_invoice_dispute_tab(
@@ -149,32 +228,8 @@ def _dunning_actions(sales_invoice) -> list[dict]:
 	if not frappe.db.table_exists("Dunning"):
 		return []
 	meta = frappe.get_meta("Dunning")
-	names = set()
-	if meta.has_field("sales_invoice"):
-		names.update(
-			frappe.get_all(
-				"Dunning",
-				filters={"sales_invoice": sales_invoice, "docstatus": 1},
-				pluck="name",
-			)
-		)
-	for field in meta.fields:
-		if field.fieldtype != "Table" or not field.options:
-			continue
-		if not frappe.db.table_exists(field.options):
-			continue
-		child = frappe.get_meta(field.options)
-		if not child.has_field("sales_invoice"):
-			continue
-		names.update(
-			frappe.get_all(
-				field.options,
-				filters={"sales_invoice": sales_invoice, "parenttype": "Dunning"},
-				pluck="parent",
-			)
-		)
 	actions = []
-	for name in sorted(names):
+	for name in sorted(_dunning_names(sales_invoice)):
 		if not frappe.db.exists("Dunning", name):
 			continue
 		docstatus = frappe.db.get_value("Dunning", name, "docstatus")
@@ -198,44 +253,36 @@ def _dunning_actions(sales_invoice) -> list[dict]:
 	return actions
 
 
-def _deactivate_action(row, dispute_name) -> None:
-	name = clean_text(row.invoice_action)
-	if not name or not frappe.db.exists("Hero Invoice Action", name):
-		return
-	frappe.db.set_value(
-		"Hero Invoice Action",
-		name,
-		{"active": 0, "dispute": dispute_name},
-		update_modified=True,
-	)
-
-
-def _resolve_dunning(row) -> None:
-	if clean_text(row.source_doctype) != "Dunning" or not clean_text(row.source_name):
-		return
-	if not frappe.db.exists("Dunning", row.source_name):
-		return
+def _dunning_names(sales_invoice) -> set:
+	"""Dunning documents that name this invoice on the header or a child row."""
+	names = set()
+	if not sales_invoice or not frappe.db.table_exists("Dunning"):
+		return names
 	meta = frappe.get_meta("Dunning")
-	if not meta.has_field("status"):
-		return
-	status = clean_text(frappe.db.get_value("Dunning", row.source_name, "status"))
-	if status in {"Resolved", "Cancelled"}:
-		return
-	frappe.db.set_value("Dunning", row.source_name, "status", "Resolved", update_modified=True)
-
-
-def _clear_hold(row) -> None:
-	if clean_text(row.action_kind) != "Hold":
-		return
-	fieldname = clean_text(row.previous_state)
-	if fieldname not in HOLD_FIELDS or clean_text(row.source_doctype) != "Sales Invoice":
-		return
-	invoice = clean_text(row.source_name)
-	if not invoice or not frappe.db.exists("Sales Invoice", invoice):
-		return
-	if not frappe.get_meta("Sales Invoice").has_field(fieldname):
-		return
-	frappe.db.set_value("Sales Invoice", invoice, fieldname, 0, update_modified=False)
+	if meta.has_field("sales_invoice"):
+		names.update(
+			frappe.get_all(
+				"Dunning",
+				filters={"sales_invoice": sales_invoice, "docstatus": 1},
+				pluck="name",
+			)
+		)
+	for field in meta.fields:
+		if field.fieldtype != "Table" or not field.options:
+			continue
+		if not frappe.db.table_exists(field.options):
+			continue
+		child = frappe.get_meta(field.options)
+		if not child.has_field("sales_invoice"):
+			continue
+		names.update(
+			frappe.get_all(
+				field.options,
+				filters={"sales_invoice": sales_invoice, "parenttype": "Dunning"},
+				pluck="parent",
+			)
+		)
+	return names
 
 
 def _can_read(doctype, name) -> bool:

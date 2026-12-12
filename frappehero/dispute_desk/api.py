@@ -58,6 +58,11 @@ def register_invoice_action(
 ) -> dict:
 	"""Register a hold, collection, dunning, or other action against an invoice."""
 	_accounts()
+	if not frappe.has_permission("Sales Invoice", "read", sales_invoice):
+		frappe.throw(_("Not permitted to read this invoice."), frappe.PermissionError)
+	if clean_text(source_doctype) and clean_text(source_name):
+		if not frappe.has_permission(source_doctype, "read", source_name):
+			frappe.throw(_("Not permitted to read the source document."), frappe.PermissionError)
 	doc = frappe.new_doc("Hero Invoice Action")
 	doc.sales_invoice = sales_invoice
 	doc.action_kind = action_kind
@@ -67,7 +72,7 @@ def register_invoice_action(
 	doc.source_name = source_name
 	doc.state = state or "Active"
 	doc.active = 1
-	doc.insert(ignore_permissions=True)
+	doc.insert()
 	return _action_summary(doc)
 
 
