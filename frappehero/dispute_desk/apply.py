@@ -44,7 +44,9 @@ def plan_releases(dispute) -> list[tuple]:
 				dunnings = _dunning_names(invoice)
 			if source_name not in dunnings:
 				_refuse(_("Dunning {0} does not cover {1}.").format(source_name, invoice))
-			if not frappe.db.exists("Dunning", source_name) or not frappe.get_meta("Dunning").has_field("status"):
+			if not frappe.db.exists("Dunning", source_name):
+				continue
+			if not frappe.get_meta("Dunning").has_field("status"):
 				continue
 			doc = frappe.get_doc("Dunning", source_name)
 			if clean_text(doc.get("status")) in {"Resolved", "Cancelled"}:
