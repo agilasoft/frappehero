@@ -5,7 +5,12 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from frappehero.dispute_desk.apply import apply_releases, collect_actions, sync_invoice_dispute
+from frappehero.dispute_desk.apply import (
+	apply_releases,
+	collect_actions,
+	plan_releases,
+	sync_invoice_dispute,
+)
 from frappehero.dispute_desk.logic import (
 	DisputeError,
 	assert_no_open_dispute,
@@ -38,9 +43,10 @@ class HeroDispute(Document):
 		if not self.releases:
 			_updated, releases = release_invoice_actions(self.sales_invoice, collect_actions(self.sales_invoice))
 			self.set("releases", releases)
+		self._release_plan = plan_releases(self)
 
 	def after_insert(self):
-		apply_releases(self)
+		apply_releases(self, getattr(self, "_release_plan", None))
 
 	def on_update(self):
 		previous = self.get_doc_before_save()
