@@ -48,10 +48,19 @@ def trash_payment(doc, method=None):
 
 def _sync_payment(doc, action):
 	previous = _previous_payment(doc)
+	previous_leaf = clean_text(previous.get("hero_cheque_leaf"))
 	selected = clean_text(doc.get("hero_cheque_leaf"))
 	bank_account = _cheque_bank_account(doc)
-	leaves = _load_leaves(bank_account, [selected, previous.get("hero_cheque_leaf")])
-	numbers = _numbers_for([leaf["name"] for leaf in leaves])
+	leaves = _payment_leaves(doc.get("company"), bank_account, selected, previous_leaf)
+	allowed = {leaf["name"] for leaf in leaves}
+	if previous_leaf and previous_leaf not in allowed:
+		if action in ("cancel", "trash"):
+			return
+		frappe.throw(
+			_("You are not permitted to change the cheque held on Cheque Leaf {0}.").format(previous_leaf),
+			frappe.PermissionError,
+		)
+	numbers = _permitted_numbers(allowed)
 	plan = plan_payment_cheque(
 		action=action,
 		payment_type=doc.get("payment_type"),
@@ -70,7 +79,7 @@ def _sync_payment(doc, action):
 	)
 	if plan["error"]:
 		frappe.throw(_(plan["error"]))
-	_write_updates(plan["updates"], doc)
+	_write_updates(plan["updates"], doc, allowed)
 	_apply_plan(doc, plan, action)
 
 
@@ -97,17 +106,19 @@ def _apply_plan(doc, plan, action):
 		frappe.db.set_value("Payment Entry", doc.name, values, update_modified=False)
 
 
-def _write_updates(updates, doc):
+def _write_updates(updates, doc, allowed):
 	party = _cheque_party(doc)
 	posting_date = doc.get("posting_date")
 	for leaf_name, changes in (updates or {}).items():
-		if not changes or not frappe.db.exists("Hero Cheque Leaf", leaf_name):
+		if not changes:
 			continue
+		if leaf_name not in allowed:
+			frappe.throw(_("You are not permitted to change Cheque Leaf {0}.").format(leaf_name), frappe.PermissionError)
 		frappe.db.sql(
 			"select name from `tabHero Cheque Leaf` where name = %s for update",
 			(leaf_name,),
 		)
-		current = {row["cheque_number"]: row for row in _numbers_for([leaf_name]).get(leaf_name, [])}
+		current = {row["cheque_number"]: row for row in _permitted_numbers([leaf_name]).get(leaf_name, [])}
 		for change in changes:
 			row = current.get(change["cheque_number"])
 			if row is None:
@@ -147,13 +158,18 @@ def suggest_cheque(bank_account=None, company=None, mode_of_payment=None, leaf=N
 	"""Next free cheque for a Pay or Internal Transfer. The form offers it; saving reserves it."""
 	_payer()
 	bank_account = clean_text(bank_account)
+	company = clean_text(company)
 	leaf = clean_text(leaf)
-	if not frappe.db.table_exists("Hero Cheque Leaf"):
+	if (
+		not company
+		or not frappe.db.table_exists("Hero Cheque Leaf")
+		or not frappe.has_permission("Hero Cheque Leaf", "read")
+	):
 		return {"leaf": "", "cheque_number": "", "available": [], "error": None, "uses_cheque": False}
-	leaves = _load_leaves(bank_account, [leaf])
-	numbers = _numbers_for([row["name"] for row in leaves])
+	leaves = _company_leaves(company, bank_account, [leaf])
+	numbers = _permitted_numbers([row["name"] for row in leaves])
 	uses_cheque = _mode_uses_cheque(mode_of_payment)
-	return preview_cheque(
+	preview = preview_cheque(
 		leaves,
 		numbers,
 		bank_account,
@@ -161,6 +177,8 @@ def suggest_cheque(bank_account=None, company=None, mode_of_payment=None, leaf=N
 		selected=leaf,
 		mode_uses_cheque=uses_cheque,
 	)
+	preview["available"] = [preview["cheque_number"]] if preview["cheque_number"] else []
+	return preview
 
 
 @frappe.whitelist()
@@ -176,13 +194,13 @@ def list_cheque_leaves(company=None, bank_account=None, status=None, usage=None,
 		filters["company"] = company
 	if bank_account:
 		filters["bank_account"] = bank_account
-	rows = frappe.get_all(
+	rows = frappe.get_list(
 		"Hero Cheque Leaf",
 		filters=filters,
 		fields=["name", "bank_account", "company", "bank", "status", "is_default"],
 		limit_page_length=0,
 	)
-	numbers = _numbers_for([row.name for row in rows])
+	numbers = _permitted_numbers([row.name for row in rows])
 	leaves = []
 	for row in rows:
 		counts = summarize_numbers(numbers.get(row.name) or [])
@@ -463,29 +481,45 @@ def _mode_uses_cheque(mode_of_payment) -> bool:
 	return mode_uses_cheque_leaf(mode, flagged)
 
 
-def _load_leaves(bank_account, extra_names) -> list[dict]:
-	if not frappe.db.table_exists("Hero Cheque Leaf"):
+def _payment_leaves(company, bank_account, selected, previous_leaf) -> list[dict]:
+	"""Leaves this payment may draw on, plus the leaf it already holds a cheque on.
+
+	The held leaf may belong to another company when the draft's company was
+	changed, so it is matched by read permission alone.
+	"""
+	leaves = _company_leaves(company, bank_account, [selected])
+	seen = {leaf["name"] for leaf in leaves}
+	previous_leaf = clean_text(previous_leaf)
+	if clean_text(company) and previous_leaf and previous_leaf not in seen:
+		leaves.extend(_readable_leaves({"name": previous_leaf}))
+	return leaves
+
+
+def _company_leaves(company, bank_account, names) -> list[dict]:
+	"""Leaves of this company the user may read, for the bank account or by name."""
+	company = clean_text(company)
+	bank_account = clean_text(bank_account)
+	if not company:
 		return []
-	fields = ["name", "bank_account", "company", "status", "is_default"]
-	rows = []
+	leaves = []
 	if bank_account:
-		rows.extend(
-			frappe.get_all(
-				"Hero Cheque Leaf",
-				filters={"bank_account": bank_account},
-				fields=fields,
-				limit_page_length=0,
-			)
-		)
-	seen = {row.name for row in rows}
-	for name in extra_names or []:
-		name = clean_text(name)
-		if not name or name in seen or not frappe.db.exists("Hero Cheque Leaf", name):
-			continue
-		extra = frappe.db.get_value("Hero Cheque Leaf", name, fields, as_dict=True)
-		if extra:
-			rows.append(extra)
-			seen.add(extra.name)
+		leaves.extend(_readable_leaves({"bank_account": bank_account, "company": company}))
+	seen = {leaf["name"] for leaf in leaves}
+	wanted = sorted({clean_text(name) for name in names or [] if clean_text(name)} - seen)
+	if wanted:
+		leaves.extend(_readable_leaves({"name": ["in", wanted], "company": company}))
+	return leaves
+
+
+def _readable_leaves(filters) -> list[dict]:
+	if not frappe.db.table_exists("Hero Cheque Leaf") or not frappe.has_permission("Hero Cheque Leaf", "read"):
+		return []
+	rows = frappe.get_list(
+		"Hero Cheque Leaf",
+		filters=filters,
+		fields=["name", "bank_account", "company", "status", "is_default"],
+		limit_page_length=0,
+	)
 	return [
 		{
 			"name": row.name,
@@ -496,6 +530,22 @@ def _load_leaves(bank_account, extra_names) -> list[dict]:
 		}
 		for row in rows
 	]
+
+
+def _permitted_numbers(leaf_names) -> dict:
+	"""Numbers of leaves already returned by a permission-checked leaf query."""
+	names = sorted({clean_text(name) for name in leaf_names or [] if clean_text(name)})
+	if not names or not frappe.db.table_exists("Hero Cheque Number"):
+		return {}
+	rows = frappe.get_list(
+		"Hero Cheque Number",
+		filters={"parent": ["in", names], "parenttype": "Hero Cheque Leaf"},
+		fields=["name", "parent", "cheque_number", "status", "payment_entry", "party", "posting_date", "idx"],
+		order_by="idx asc",
+		parent_doctype="Hero Cheque Leaf",
+		limit_page_length=0,
+	)
+	return _group_numbers(names, rows)
 
 
 def _numbers_for(leaf_names) -> dict:
@@ -509,6 +559,10 @@ def _numbers_for(leaf_names) -> dict:
 		order_by="idx asc",
 		limit_page_length=0,
 	)
+	return _group_numbers(names, rows)
+
+
+def _group_numbers(names, rows) -> dict:
 	grouped = {name: [] for name in names}
 	for row in rows:
 		grouped.setdefault(row.parent, []).append(
