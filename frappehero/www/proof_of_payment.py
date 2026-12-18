@@ -10,9 +10,9 @@ from urllib.parse import quote
 
 import frappe
 
-no_cache = 1
+from frappehero.roles import ACCOUNTS_STAFF_ROLES
 
-_ROLES = {"System Manager", "Accounts Manager", "Accounts User"}
+no_cache = 1
 
 
 def get_context(context):
@@ -22,7 +22,7 @@ def get_context(context):
 	context.no_cache = 1
 	# This template is ours. The website sandbox blocks the JSON we embed for the app.
 	context.safe_render = False
-	context.permitted = bool(set(frappe.get_roles()).intersection(_ROLES))
+	context.permitted = bool(ACCOUNTS_STAFF_ROLES.intersection(frappe.get_roles()))
 	context.csrf_token = frappe.sessions.get_csrf_token() if context.permitted else ""
 	context.user = frappe.session.user
 	context.date_format = frappe.get_system_settings("date_format") or "yyyy-mm-dd"
