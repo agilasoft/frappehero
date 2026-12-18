@@ -21,8 +21,10 @@ from frappehero.finance_desk.proof_logic import (
 )
 from frappehero.flags import clean_text
 
-_PROOF_ROLES = ("System Manager", "Accounts Manager", "Accounts User")
-_MANAGER_ROLES = {"System Manager", "Accounts Manager"}
+from frappehero.roles import ACCOUNTS_MANAGER_ROLES, ACCOUNTS_STAFF_ROLES
+
+_PROOF_ROLES = tuple(ACCOUNTS_STAFF_ROLES)
+_MANAGER_ROLES = ACCOUNTS_MANAGER_ROLES
 
 
 def stamp_proof(doc, method=None):

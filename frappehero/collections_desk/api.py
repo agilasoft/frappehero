@@ -23,7 +23,9 @@ from frappehero.dispute_desk.api import aging_rows, open_dispute_rows, receivabl
 from frappehero.dispute_desk.logic import DisputeError
 from frappehero.flags import as_flag, clean_text, parse_payload
 
-STAFF = ("System Manager", "Accounts Manager", "Accounts User")
+from frappehero.roles import ACCOUNTS_STAFF_ROLES
+
+STAFF = tuple(ACCOUNTS_STAFF_ROLES)
 
 
 def _staff():

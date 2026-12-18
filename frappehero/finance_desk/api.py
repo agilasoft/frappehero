@@ -30,6 +30,7 @@ from frappehero.finance_desk.receivable_repair import (
 	preview_defaults,
 	preview_repair,
 )
+from frappehero.audit import record_action
 from frappehero.flags import as_flag, clean_text, parse_payload
 
 
@@ -420,7 +421,9 @@ def preview_bsp_rates(from_date: str, to_date: str) -> dict:
 def apply_bsp_rates(from_date: str, to_date: str) -> dict:
 	_finance()
 	_require_bsp_field()
-	return _collect_bsp(from_date, to_date, write=True)
+	result = _collect_bsp(from_date, to_date, write=True)
+	record_action("BSP Rates Apply", None, {"from_date": from_date, "to_date": to_date}, result)
+	return result
 
 
 def sync_recent_bsp_rates() -> dict:
@@ -571,7 +574,9 @@ def apply_receivable_repair(
 	signature: str | dict | None = None,
 ) -> dict:
 	_finance()
-	return apply_repair(company, wrong_account, usd_account, other_account, signature)
+	result = apply_repair(company, wrong_account, usd_account, other_account, signature)
+	record_action("Receivable Repair Apply", company, signature, result)
+	return result
 
 
 @frappe.whitelist()
@@ -605,7 +610,9 @@ def apply_ar_ap_account(
 	signature: str | dict | None = None,
 ) -> dict:
 	_finance()
-	return apply_accounts(company, side, from_account, to_account, signature)
+	result = apply_accounts(company, side, from_account, to_account, signature)
+	record_action("AR/AP Account Apply", company, signature, result)
+	return result
 
 
 @frappe.whitelist()
@@ -616,7 +623,9 @@ def apply_receivable_defaults(
 	other_account: str | None = None,
 ) -> dict:
 	_finance()
-	return apply_defaults(company, wrong_account, usd_account, other_account)
+	result = apply_defaults(company, wrong_account, usd_account, other_account)
+	record_action("Receivable Defaults Apply", company, None, result)
+	return result
 
 
 def _batch_summary(doc, include_lines: bool) -> dict:

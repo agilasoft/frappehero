@@ -4,12 +4,12 @@
 import frappe
 
 from frappehero.catalog import ideas_for
+from frappehero.roles import may_open_app
 
 
 @frappe.whitelist()
 def has_app_permission() -> bool:
-	roles = set(frappe.get_roles())
-	return bool(roles.intersection({"System Manager", "Accounts Manager"}))
+	return may_open_app(frappe.get_roles())
 
 
 @frappe.whitelist()

@@ -13,7 +13,17 @@ bench --site your-site install-app frappehero
 bench --site your-site migrate
 ```
 
-**Frappe Hero** is an icon on the desktop and opens at `/desk/frappe-hero`. The dock lists Frappe Hero, Permission Studio, Accounts Mapping, Access Desk, Finance Desk, Dispute Desk, and Collections Desk. System Manager can use every module. Accounts Manager can use Account Mapper, the unmapped report, the finance desk, the dispute desk, and the collections desk. Accounts User can log collection calls, send a statement, raise a claim or incident, and draft a receipt.
+**Frappe Hero** is an icon on the desktop and opens at `/desk/frappe-hero`. The dock lists Frappe Hero, Permission Studio, Accounts Mapping, Access Desk, Finance Desk, Dispute Desk, and Collections Desk. System Manager can use every module. Accounts Manager can use Account Mapper, the unmapped report, the finance desk, the dispute desk, and the collections desk. Accounts User sees the same app on the desk and can open Collection Call, Proof of Payment, and the other screens their role allows; they can log collection calls, send a statement, raise a claim or incident, and draft a receipt.
+
+## Compatibility
+
+`pyproject.toml` declares **Frappe** and **ERPNext** `>=15.0.0,<18.0.0`. Each release is checked with offline logic tests (`python -m unittest discover -s frappehero -p "test_*.py"`) and JavaScript unit checks in CI. Desk and posting behavior should be smoke-tested on your bench before production upgrades. After every Frappe Hero update, run `bench build --app frappehero`, `bench --site <site-name> migrate`, and reload the desk.
+
+Product packaging (which modules to adopt first by persona) is described in [docs/product-packs.md](docs/product-packs.md).
+
+## Hero Action Log
+
+Finance apply actions—receivable repair, AR/AP account change, receivable defaults, and BSP rate apply—write a read-only **Hero Action Log** row with the user, company, preview signature, a summary hash, and compact JSON counts. System Manager and Accounts Manager can open the list from Finance Desk. Migrate after updating Frappe Hero so the DocType exists.
 
 ## Status
 
