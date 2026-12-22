@@ -1,0 +1,156 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "creation": "2026-12-22 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "foreign_currency_section",
+  "preserve_foreign_currency_amounts",
+  "foreign_currency_description",
+  "selling_section",
+  "preserve_currency_quotation",
+  "preserve_currency_sales_order",
+  "preserve_currency_delivery_note",
+  "preserve_currency_sales_invoice",
+  "buying_section",
+  "preserve_currency_supplier_quotation",
+  "preserve_currency_purchase_order",
+  "preserve_currency_purchase_receipt",
+  "preserve_currency_purchase_invoice"
+ ],
+ "fields": [
+  {
+   "fieldname": "foreign_currency_section",
+   "fieldtype": "Section Break",
+   "label": "Foreign Currency Management"
+  },
+  {
+   "default": "0",
+   "description": "Preserve transaction currency item rates, amounts, discounts, taxes, and totals when the exchange rate changes. Recalculate only the company currency equivalents.",
+   "fieldname": "preserve_foreign_currency_amounts",
+   "fieldtype": "Check",
+   "label": "Preserve Foreign Currency Amounts"
+  },
+  {
+   "fieldname": "foreign_currency_description",
+   "fieldtype": "HTML",
+   "label": "Foreign Currency Help",
+   "options": "<p class=\"text-muted\">When enabled, changing only the exchange rate on a draft foreign-currency transaction keeps billing amounts in the transaction currency and refreshes company-currency totals using the new rate. Choose which transaction types use this behavior below.</p>"
+  },
+  {
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "fieldname": "selling_section",
+   "fieldtype": "Section Break",
+   "label": "Selling Transactions"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Quotations when the exchange rate changes.",
+   "fieldname": "preserve_currency_quotation",
+   "fieldtype": "Check",
+   "label": "Quotation"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Sales Orders when the exchange rate changes.",
+   "fieldname": "preserve_currency_sales_order",
+   "fieldtype": "Check",
+   "label": "Sales Order"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Delivery Notes when the exchange rate changes.",
+   "fieldname": "preserve_currency_delivery_note",
+   "fieldtype": "Check",
+   "label": "Delivery Note"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Sales Invoices when the exchange rate changes.",
+   "fieldname": "preserve_currency_sales_invoice",
+   "fieldtype": "Check",
+   "label": "Sales Invoice"
+  },
+  {
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "fieldname": "buying_section",
+   "fieldtype": "Section Break",
+   "label": "Buying Transactions"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Supplier Quotations when the exchange rate changes.",
+   "fieldname": "preserve_currency_supplier_quotation",
+   "fieldtype": "Check",
+   "label": "Supplier Quotation"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Purchase Orders when the exchange rate changes.",
+   "fieldname": "preserve_currency_purchase_order",
+   "fieldtype": "Check",
+   "label": "Purchase Order"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Purchase Receipts when the exchange rate changes.",
+   "fieldname": "preserve_currency_purchase_receipt",
+   "fieldtype": "Check",
+   "label": "Purchase Receipt"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:doc.preserve_foreign_currency_amounts",
+   "description": "Apply preserve behavior on draft Purchase Invoices when the exchange rate changes.",
+   "fieldname": "preserve_currency_purchase_invoice",
+   "fieldtype": "Check",
+   "label": "Purchase Invoice"
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-22 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Frappe Hero",
+ "name": "Hero Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1,
+ "description": "Site-wide Frappe Hero options, including foreign-currency exchange-rate handling on transactions."
+}
