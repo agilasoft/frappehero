@@ -33,8 +33,26 @@ doctype_list_js = {
 	"Hero Permission Group": "public/js/hero_permission_group_list.js",
 }
 
+boot_session = "frappehero.foreign_currency_management.extend_bootinfo"
+
+_TRANSACTION_FORMS = [
+	"Quotation",
+	"Sales Order",
+	"Delivery Note",
+	"Sales Invoice",
+	"Supplier Quotation",
+	"Purchase Order",
+	"Purchase Receipt",
+	"Purchase Invoice",
+]
+
+_FOREIGN_CURRENCY_JS = "public/js/foreign_currency_management.js"
+
 doctype_js = {
-	"Sales Invoice": "public/js/sales_invoice_dispute.js",
+	"Sales Invoice": [
+		_FOREIGN_CURRENCY_JS,
+		"public/js/sales_invoice_dispute.js",
+	],
 	"Payment Entry": [
 		"public/js/payment_entry_cheque.js",
 		"public/js/payment_entry_references.js",
@@ -42,6 +60,10 @@ doctype_js = {
 	],
 	"Opening Invoice Creation Tool": "public/js/opening_invoice_creation_tool.js",
 }
+for _transaction_doctype in _TRANSACTION_FORMS:
+	if _transaction_doctype == "Sales Invoice":
+		continue
+	doctype_js[_transaction_doctype] = _FOREIGN_CURRENCY_JS
 
 # Credit Note uploads a return Sales Invoice. Debit Note uploads a return
 # Purchase Invoice. ERPNext's own class still builds Sales and Purchase.
